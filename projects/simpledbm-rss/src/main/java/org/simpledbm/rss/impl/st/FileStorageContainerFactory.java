@@ -35,6 +35,12 @@ import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.RandomAccessFile;
+import java.nio.file.FileVisitResult;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.util.Arrays;
 import java.util.Properties;
 
 import org.simpledbm.common.api.exception.ExceptionHandler;
@@ -50,6 +56,9 @@ import org.simpledbm.rss.api.st.StorageException;
 
 /**
  * Factory for creating instances of File based StorageContainer objects.
+ * Create mode must be rw, rwd or rws. Open mode also accepts r.
+ * Flush mode defaults to force.true and also accepts force.false or noforce.
+ * Invalid modes raise StorageException before any files are changed.
  * 
  * @author Dibyendu Majumdar
  * @since 24-Jun-2005
@@ -94,11 +103,6 @@ public final class FileStorageContainerFactory implements
     private static final String defaultBasePath = ".";
 
     /**
-     * Flags to indicate whether the base path has been verified.
-     */
-    private boolean basePathVerified = false;
-
-    /**
      * Values can be noforce, force.true or force.false.
      */
     private final String flushMode;
@@ -137,25 +141,31 @@ public final class FileStorageContainerFactory implements
             "Unable to delete {0} as named object is not a StorageContainer");
     static Message m_ES0024 = new Message('R', 'S', MessageType.ERROR, 24,
             "Unable to delete path name {0}");
+    static Message m_ES0025 = new Message('R', 'S', MessageType.ERROR, 25,
+            "Invalid value {1} for {0}");
 
     public FileStorageContainerFactory(Platform platform, Properties props) {
         po = platform.getPlatformObjects(StorageContainerFactory.LOGGER_NAME);
         log = po.getLogger();
         exceptionHandler = po.getExceptionHandler();
         basePath = props.getProperty(BASE_PATH, defaultBasePath);
-        createMode = props.getProperty(CREATE_MODE, defaultCreateMode);
-        openMode = props.getProperty(OPEN_MODE, defaultOpenMode);
-        flushMode = props.getProperty(FLUSH_MODE, DEFAULT_FLUSH_MODE);
+        createMode = mode(props, CREATE_MODE, defaultCreateMode, "rw", "rwd");
+        openMode = mode(props, OPEN_MODE, defaultOpenMode, "rw", "rwd", "r");
+        flushMode = mode(props, FLUSH_MODE, DEFAULT_FLUSH_MODE, "force.false", "noforce");
     }
 
     public FileStorageContainerFactory(Platform platform) {
-        po = platform.getPlatformObjects(StorageContainerFactory.LOGGER_NAME);
-        log = po.getLogger();
-        exceptionHandler = po.getExceptionHandler();
-        basePath = defaultBasePath;
-        createMode = defaultCreateMode;
-        openMode = defaultOpenMode;
-        flushMode = DEFAULT_FLUSH_MODE;
+        this(platform, new Properties());
+    }
+
+    private String mode(Properties props, String key, String defaultMode,
+            String... alternatives) {
+        String value = props.getProperty(key, defaultMode);
+        if (!defaultMode.equals(value) && !Arrays.asList(alternatives).contains(value)) {
+            exceptionHandler.errorThrow(getClass(), "mode",
+                    new StorageException(new MessageInstance(m_ES0025, key, value)));
+        }
+        return value;
     }
 
     public void init() {
@@ -166,9 +176,6 @@ public final class FileStorageContainerFactory implements
      * Checks the existence of the base path. Optionally creates the base path.
      */
     private void checkBasePath(boolean create) throws StorageException {
-        if (basePathVerified) {
-            return;
-        }
         File file = new File(basePath);
         if (!file.exists()) {
             if (!create) {
@@ -181,7 +188,7 @@ public final class FileStorageContainerFactory implements
                 log.debug(getClass(), "checkBasePath",
                         "SIMPLEDBM-DEBUG: Creating base path " + basePath);
             }
-            if (!file.mkdirs()) {
+            if (!file.mkdirs() && !file.isDirectory()) {
                 exceptionHandler.errorThrow(getClass(),
                         "checkBasePath", new StorageException(
                                 new MessageInstance(m_ES0012, BASE_PATH,
@@ -193,7 +200,6 @@ public final class FileStorageContainerFactory implements
                     "checkBasePath", new StorageException(new MessageInstance(
                             m_ES0013, BASE_PATH, basePath)));
         }
-        basePathVerified = true;
     }
 
     /**
@@ -220,7 +226,7 @@ public final class FileStorageContainerFactory implements
                             "SIMPLEDBM-DEBUG: Creating path "
                                     + parentFile.getPath());
                 }
-                if (!parentFile.mkdirs()) {
+                if (!parentFile.mkdirs() && !parentFile.isDirectory()) {
                     exceptionHandler.errorThrow(getClass(),
                             "getFileName", new StorageException(
                                     new MessageInstance(m_ES0015, parentFile
@@ -232,9 +238,7 @@ public final class FileStorageContainerFactory implements
     }
 
     /**
-     * Creates a new File based Storage Container object. If a container of the
-     * same name already exists, it is over-written. By default the container is
-     * opened in read/write mode.
+     * Creates a container exclusively. An existing file is left unchanged.
      */
     public final StorageContainer createIfNotExisting(String logicalName)
             throws StorageException {
@@ -321,7 +325,7 @@ public final class FileStorageContainerFactory implements
         File file = new File(name);
         try {
             if (!file.exists() || !file.isFile() || !file.canRead()
-                    || !file.canWrite()) {
+                    || (!"r".equals(openMode) && !file.canWrite())) {
                 exceptionHandler.errorThrow(getClass(), "open",
                         new StorageException(
                                 new MessageInstance(m_ES0019, name)));
@@ -365,46 +369,48 @@ public final class FileStorageContainerFactory implements
         checkBasePath(false);
         String name = getFileName(logicalName, false);
         File file = new File(name);
-        return file.exists();
+        return file.isFile();
     }
 
-    private void deleteRecursively(File dir) {
-        if (dir.isDirectory()) {
-            File[] files = dir.listFiles();
-            for (File file : files) {
-                if (file.isDirectory()) {
-                    deleteRecursively(file);
-                } else {
-                    if (log.isDebugEnabled()) {
-                        log.debug(getClass(),
-                                "deleteRecursively",
-                                "SIMPLEDBM-DEBUG: Deleting "
-                                        + file.getAbsolutePath());
-                    }
-                    if (!file.delete()) {
-                        exceptionHandler.errorThrow(getClass(),
-                                "deleteRecursively", new StorageException(
-                                        new MessageInstance(m_ES0016, file
-                                                .getAbsolutePath())));
-                    }
-                }
-            }
-        }
-        if (log.isDebugEnabled()) {
-            log.debug(getClass(), "deleteRecursively",
-                    "SIMPLEDBM-DEBUG: Deleting " + dir.getAbsolutePath());
-        }
-        if (!dir.delete()) {
-            exceptionHandler.errorThrow(getClass(),
-                    "deleteRecursively",
-                    new StorageException(new MessageInstance(m_ES0024, dir
-                            .getAbsolutePath())));
+    static void validateDropTarget(Path root) throws IOException {
+        Path target = root.toRealPath();
+        Path workingDirectory = new File(".").toPath().toRealPath();
+        if (target.getParent() == null || workingDirectory.startsWith(target)
+                || Files.isSymbolicLink(root)) {
+            throw new IOException("Storage must use a dedicated directory");
         }
     }
 
+    /**
+     * Drop a dedicated storage directory without following symbolic links.
+     * Refuse to delete a filesystem root, the working directory or its ancestors.
+     */
     public void drop() {
         checkBasePath(false);
-        File file = new File(basePath);
-        deleteRecursively(file);
+        Path root = new File(basePath).toPath();
+        try {
+            validateDropTarget(root);
+            Files.walkFileTree(root, new SimpleFileVisitor<Path>() {
+                @Override
+                public FileVisitResult visitFile(Path file, BasicFileAttributes attrs)
+                        throws IOException {
+                    Files.delete(file);
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public FileVisitResult postVisitDirectory(Path dir, IOException failure)
+                        throws IOException {
+                    if (failure != null) {
+                        throw failure;
+                    }
+                    Files.delete(dir);
+                    return FileVisitResult.CONTINUE;
+                }
+            });
+        } catch (IOException e) {
+            exceptionHandler.errorThrow(getClass(), "drop", new StorageException(
+                    new MessageInstance(m_ES0024, basePath), e));
+        }
     }
 }

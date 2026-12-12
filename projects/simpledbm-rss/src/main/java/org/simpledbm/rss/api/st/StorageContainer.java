@@ -77,8 +77,8 @@ public interface StorageContainer {
     int read(long position, byte[] buffer, int bufferOffset, int length);
 
     /**
-     * Ensures that all data written to the container is flushed to secondary
-     * storage.
+     * Flushes writes according to the configured storage policy. The file
+     * implementation skips the explicit force operation in noforce mode.
      * 
      * @throws StorageException Thrown if there is an error while flushing the
      *             data.

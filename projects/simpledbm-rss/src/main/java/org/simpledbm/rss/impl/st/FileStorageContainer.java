@@ -35,6 +35,7 @@ import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
+import java.nio.channels.NonWritableChannelException;
 import java.nio.channels.OverlappingFileLockException;
 
 import org.simpledbm.common.api.exception.ExceptionHandler;
@@ -154,7 +155,6 @@ public final class FileStorageContainer implements StorageContainer, Dumpable {
     public final synchronized void flush() {
         isValid();
         try {
-            // FIXME hard coded values
             if ("force.true".equals(flushMode)) {
                 file.getChannel().force(true);
             } else if ("force.false".equals(flushMode)) {
@@ -198,7 +198,7 @@ public final class FileStorageContainer implements StorageContainer, Dumpable {
                         new StorageException(
                                 new MessageInstance(m_ES0008, name)));
             }
-        } catch (IOException e) {
+        } catch (IOException | NonWritableChannelException e) {
             exceptionHandler
                     .errorThrow(this.getClass(), "lock",
                             new StorageException(new MessageInstance(m_ES0008,
@@ -209,7 +209,7 @@ public final class FileStorageContainer implements StorageContainer, Dumpable {
     public final synchronized void unlock() {
         isValid();
         if (lock == null) {
-            exceptionHandler.errorThrow(this.getClass(), "lock",
+            exceptionHandler.errorThrow(this.getClass(), "unlock",
                     new StorageException(new MessageInstance(m_ES0009, name)));
         }
         try {
@@ -217,7 +217,7 @@ public final class FileStorageContainer implements StorageContainer, Dumpable {
             lock = null;
         } catch (IOException e) {
             exceptionHandler
-                    .errorThrow(this.getClass(), "lock",
+                    .errorThrow(this.getClass(), "unlock",
                             new StorageException(new MessageInstance(m_ES0010,
                                     name), e));
         }

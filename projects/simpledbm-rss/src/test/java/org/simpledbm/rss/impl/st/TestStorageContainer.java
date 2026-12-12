@@ -32,6 +32,9 @@
 package org.simpledbm.rss.impl.st;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Properties;
 
 import junit.framework.Test;
@@ -136,44 +139,183 @@ public class TestStorageContainer extends BaseTestCase {
         factory.delete("testfile1");
     }
 
-    // test case disabled
-    public void _testCase4() throws Exception {
+    private Properties storageProperties(File directory) {
         Properties properties = new Properties();
-        properties.setProperty("storage.basePath",
-                "testdata/TestStorageContainer");
-        final StorageContainerFactory factory = new FileStorageContainerFactory(
-                platform, properties);
-        factory.create("lockfile").close();
-        try {
-            StorageContainer sc = factory.open("lockfile");
+        properties.setProperty("storage.basePath", directory.getPath());
+        return properties;
+    }
+
+    public void testDropTargetValidation() throws Exception {
+        Path cwd = new File(".").toPath().toRealPath();
+        for (Path dir = cwd; dir != null; dir = dir.getParent()) {
             try {
-                sc.lock();
-
-                Thread t = new Thread(new Runnable() {
-                    public void run() {
-                        StorageContainer sc2 = factory.open("lockfile");
-                        try {
-                            sc2.lock();
-                            // THIS TEST DOES NOT WORK ON MAC OS X
-
-                            sc2.unlock();
-                        } catch (Exception e) {
-                            setThreadFailed(Thread.currentThread(), e);
-                        } finally {
-                            sc2.close();
-                        }
-                    }
-                });
-                sc.unlock();
-            } finally {
-                sc.close();
+                FileStorageContainerFactory.validateDropTarget(dir);
+                fail("Unsafe drop target accepted " + dir);
+            } catch (IOException expected) {
+                // Test validation alone so a regression cannot delete the working tree.
             }
-        } catch (Exception e) {
-            fail(e.getMessage());
-        } finally {
-            factory.delete("lockfile");
         }
-        checkThreadFailures();
+    }
+
+    public void testDropLeavesLinkTargetIntact() throws Exception {
+        Path storage = Files.createTempDirectory("st-drop");
+        Path outside = Files.createTempDirectory("st-outside");
+        Path marker = Files.createFile(outside.resolve("marker"));
+        Path link = storage.resolve("link");
+        try {
+            try {
+                Files.createSymbolicLink(link, outside);
+            } catch (UnsupportedOperationException | IOException e) {
+                System.out.println("Skipping symbolic link test: " + e);
+                return;
+            }
+            StorageContainerFactory factory = new FileStorageContainerFactory(
+                    platform, storageProperties(storage.toFile()));
+            factory.drop();
+            assertFalse(Files.exists(storage));
+            assertTrue(Files.exists(marker));
+        } finally {
+            Files.deleteIfExists(link);
+            Files.deleteIfExists(storage);
+            Files.deleteIfExists(marker);
+            Files.deleteIfExists(outside);
+        }
+    }
+
+    public void testPositionedRead() throws Exception {
+        File dir = Files.createTempDirectory("st-read").toFile();
+        StorageContainerFactory factory = new FileStorageContainerFactory(
+                platform, storageProperties(dir));
+        StorageContainer sc = factory.create("data");
+        try {
+            sc.write(0, new byte[] { 1, 2, 3, 4 }, 1, 3);
+            byte[] data = new byte[5];
+            assertEquals(2, sc.read(1, data, 1, 4));
+            assertEquals(0, data[0]);
+            assertEquals(3, data[1]);
+            assertEquals(4, data[2]);
+            assertEquals(0, data[3]);
+            assertEquals(-1, sc.read(3, data, 0, 1));
+        } finally {
+            sc.close();
+            factory.drop();
+        }
+    }
+
+    public void testInvalidModes() {
+        for (String key : new String[] { "storage.createMode", "storage.openMode",
+                "storage.flushMode" }) {
+            Properties properties = new Properties();
+            properties.setProperty(key, "invalid");
+            try {
+                new FileStorageContainerFactory(platform, properties);
+                fail("Accepted invalid " + key);
+            } catch (StorageException e) {
+                assertEquals(25, e.getErrorCode());
+            }
+        }
+    }
+
+    public void testReinitializeAfterDrop() throws Exception {
+        File dir = Files.createTempDirectory("st-init").toFile();
+        StorageContainerFactory factory = new FileStorageContainerFactory(
+                platform, storageProperties(dir));
+        factory.init();
+        factory.drop();
+        assertFalse(dir.exists());
+        factory.init();
+        try {
+            assertTrue(dir.isDirectory());
+        } finally {
+            dir.delete();
+        }
+    }
+
+    public void testDirectoryIsNotContainer() throws Exception {
+        File dir = Files.createTempDirectory("st-dir").toFile();
+        StorageContainerFactory factory = new FileStorageContainerFactory(
+                platform, storageProperties(dir));
+        try {
+            factory.create("nested/data").close();
+            assertTrue(factory.exists("nested/data"));
+            assertFalse(factory.exists("nested"));
+        } finally {
+            factory.drop();
+        }
+    }
+
+    public void testReplacementClosesPreviousContainer() throws Exception {
+        File dir = Files.createTempDirectory("st-register").toFile();
+        Properties properties = storageProperties(dir);
+        StorageContainerFactory factory = new FileStorageContainerFactory(platform, properties);
+        StorageManager manager = new StorageManagerImpl(platform, properties);
+        StorageContainer first = factory.create("first");
+        try {
+            manager.register(1, first);
+            manager.register(1, first);
+            first.flush();
+            StorageContainer second = factory.create("second");
+            manager.register(1, second);
+            assertSame(second, manager.getInstance(1));
+            try {
+                first.flush();
+                first.close();
+                fail("Replaced container still open");
+            } catch (StorageException e) {
+                assertEquals(1, e.getErrorCode());
+            }
+            second.flush();
+            manager.remove(1);
+            assertNull(manager.getInstance(1));
+        } finally {
+            manager.shutdown();
+            factory.drop();
+        }
+    }
+
+    public void testReadOnlyLock() throws Exception {
+        File dir = Files.createTempDirectory("st-readonly").toFile();
+        Properties properties = storageProperties(dir);
+        properties.setProperty("storage.openMode", "r");
+        StorageContainerFactory factory = new FileStorageContainerFactory(platform, properties);
+        factory.create("data").close();
+        StorageContainer sc = factory.open("data");
+        try {
+            sc.lock();
+            fail("Exclusive lock acquired on read-only file");
+        } catch (StorageException e) {
+            assertEquals(8, e.getErrorCode());
+        } finally {
+            sc.close();
+            factory.drop();
+        }
+    }
+
+    public void testExclusiveLock() throws Exception {
+        File dir = Files.createTempDirectory("st-lock").toFile();
+        StorageContainerFactory factory = new FileStorageContainerFactory(
+                platform, storageProperties(dir));
+        StorageContainer first = factory.create("lockfile");
+        try {
+            StorageContainer second = factory.open("lockfile");
+            try {
+                first.lock();
+                try {
+                    second.lock();
+                    fail("Second handle acquired an exclusive lock");
+                } catch (StorageException e) {
+                    assertEquals(8, e.getErrorCode());
+                }
+                first.unlock();
+                second.lock();
+                second.unlock();
+            } finally {
+                second.close();
+            }
+        } finally {
+            first.close();
+            factory.drop();
+        }
     }
 
     public static Test suite() {
@@ -181,6 +323,15 @@ public class TestStorageContainer extends BaseTestCase {
         suite.addTest(new TestStorageContainer("testCreate"));
         suite.addTest(new TestStorageContainer("testCase2"));
         suite.addTest(new TestStorageContainer("testCase3"));
+        suite.addTest(new TestStorageContainer("testInvalidModes"));
+        suite.addTest(new TestStorageContainer("testReinitializeAfterDrop"));
+        suite.addTest(new TestStorageContainer("testDirectoryIsNotContainer"));
+        suite.addTest(new TestStorageContainer("testReplacementClosesPreviousContainer"));
+        suite.addTest(new TestStorageContainer("testExclusiveLock"));
+        suite.addTest(new TestStorageContainer("testReadOnlyLock"));
+        suite.addTest(new TestStorageContainer("testPositionedRead"));
+        suite.addTest(new TestStorageContainer("testDropTargetValidation"));
+        suite.addTest(new TestStorageContainer("testDropLeavesLinkTargetIntact"));
         return suite;
     }
 

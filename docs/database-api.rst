@@ -180,13 +180,14 @@ Server Options
 +-------------------------------------+------------------------------------------------------------+
 | ``storage.basePath``                | Defines the base location of the                           |
 |                                     | SimpleDBM database. All files and directories are created  |
-|                                     | relative to this location.                                 |
+|                                     | relative to this location. Use a dedicated directory.      |
+|                                     | Drop removes its contents and refuses a symbolic link,     |
+|                                     | filesystem root, working directory or its ancestors.       |
 +-------------------------------------+------------------------------------------------------------+
-| ``storage.createMode``              | Defines mode in which files will be                        |
-|                                     | created. Default is ``"rws"``.                             |
+| ``storage.createMode``              | Create files with rw, rwd or rws (default).                |
+|                                     | Invalid storage modes fail at factory construction.        |
 +-------------------------------------+------------------------------------------------------------+
-| ``storage.openMode``                | Defines mode in which files will be                        |
-|                                     | opened. Default is ``"rws"``.                              |
+| ``storage.openMode``                | Open files with r, rw, rwd or rws (default).               |
 +-------------------------------------+------------------------------------------------------------+
 | ``storage.flushMode``               | Defines mode in which files will be flushed. Possible      |
 |                                     | values are noforce, force.true (default), and force.false  |

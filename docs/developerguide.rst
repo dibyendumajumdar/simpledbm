@@ -432,8 +432,8 @@ identifiers.
 ::
 
  StorageContainerFactory storageFactory
-    = new FileStorageContainerFactory();
- StorageManager storageManager = new StorageManagerImpl();
+    = new FileStorageContainerFactory(platform, properties);
+ StorageManager storageManager = new StorageManagerImpl(platform, properties);
  StorageContainer sc = storageFactory.open("dual");
  storageManager.register(0, sc);
 
@@ -444,6 +444,11 @@ modules may obtain access to the storage container as follows:
 ::
 
  StorageContainer sc = storageManager.getInstance(0);
+
+An unknown ID returns ``null``. The manager closes a container on removal,
+shutdown or replacement by a different instance. Registering the same
+instance again under the same ID leaves it open. Callers must finish using
+the old handle before replacing or removing it.
 
 Default Implementation
 ======================
@@ -467,14 +472,24 @@ are listed below.
 | storage.openMode   | This is used to set the ``RandomAccessFile`` |
 |                    | mode when a container is opened.             |
 +--------------------+----------------------------------------------+
-| storage.flushMode  | The flushMode has two values:                |
-|                    | force.true causes force(true) to be invoked  |
-|                    | on the file channel when the container is    |
-|                    | flushed.                                     |
-|                    | force.false causes force(false) to be        |
-|                    | ivoked. A missing flushMode causes the call  |
-|                    | to force() to do nothing.                    |
+| storage.flushMode  | force.true (default) forces file data and    |
+|                    | metadata. force.false forces file data.      |
+|                    | noforce skips the explicit force call.       |
 +--------------------+----------------------------------------------+
+
+Creation and opening default to ``rws``. Both accept ``rw`` and ``rwd``.
+Opening also accepts ``r`` for reading. An exclusive lock requires a writable
+handle and raises ``StorageException`` on a read-only handle.
+The factory rejects unsupported
+modes before changing any files. With ``rw`` and ``noforce``, a flush
+does not guarantee that buffered writes survive a crash.
+
+Use a dedicated storage directory. The factory checks the directory on
+each operation and ``init()`` recreates it after ``drop()``. Only regular
+files count as containers. The drop operation removes the entire tree,
+including unrelated files, without following symbolic links within it.
+It refuses a symbolic link as the base directory, a filesystem root, the
+working directory or an ancestor of the working directory.
 
 Note that some of the modes can have a big impact on performance of
 SimpleDBM. 

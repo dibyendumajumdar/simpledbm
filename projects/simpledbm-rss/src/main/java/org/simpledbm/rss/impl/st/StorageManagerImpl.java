@@ -78,6 +78,10 @@ public final class StorageManagerImpl implements StorageManager {
 
     public final void register(int id, StorageContainer container) {
         synchronized (map) {
+            StorageContainerHolder previous = map.get(id);
+            if (previous != null && previous.getContainer() != container) {
+                previous.getContainer().close();
+            }
             map.put(id, new StorageContainerHolder(id, container));
         }
     }
@@ -87,11 +91,6 @@ public final class StorageManagerImpl implements StorageManager {
         synchronized (map) {
             containerHolder = map.get(id);
         }
-        //        if (container == null) {
-        //            throw new StorageException(
-        //                    "SIMPLEDBM-ESTM-001: Unable to find an instance of StorageContainer "
-        //                            + id);
-        //        }
         if (containerHolder == null) {
             return null;
         }

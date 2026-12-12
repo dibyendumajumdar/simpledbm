@@ -43,6 +43,9 @@ public interface StorageManager {
     /**
      * Associates a StorageContainer with an integer id that can be used
      * subsequently to obtain a reference to the StorageContainer.
+     * The manager closes a different container previously registered under
+     * this id before installing the replacement. Registering the same
+     * instance again leaves it open.
      * 
      * @param id The unique identity of the StorageContainer
      * @param container The StorageContainer object
@@ -53,9 +56,7 @@ public interface StorageManager {
      * Retrieve an instance of a StorageContainer based upon its integer id.
      * 
      * @param id The unique identity of the StorageContainer
-     * @return The StorageContainer object associated with the specified id.
-     * @throws StorageException Thrown if the specified StorageContainer
-     *             instance is not found.
+     * @return The registered container, or null if the id is unknown.
      */
     StorageContainer getInstance(int id);
 
