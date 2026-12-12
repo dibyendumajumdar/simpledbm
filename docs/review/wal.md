@@ -37,6 +37,40 @@ representation, the record format and the public contracts during the review.
   from that barrier. The existing `log.disableFlushRequests` option can skip
   both callers' requests when the anchor is clean. Test this explicitly.
 
+### Recovery scans and direct reads
+
+Recovery is a primary consumer of the WAL. Preserve these access patterns in
+[TransactionManagerImpl](../../projects/simpledbm-rss/src/main/java/org/simpledbm/rss/impl/tx/TransactionManagerImpl.java).
+
+| Operation | Required behaviour |
+| --- | --- |
+| Checkpoint and analysis | Start a forward scan at the checkpoint LSN, inclusive. Read the begin and end records and continue with the same reader. |
+| Redo | Open a separate forward scan at the minimum recovery LSN of dirty pages. This can precede the checkpoint. |
+| Restart undo | Read individual records by LSN, following transaction and compensation links across segments. |
+| Normal rollback | Read records by LSN even if they are still buffered and have never been forced. |
+
+Analysis and redo each capture a durable upper bound. Honour that bound
+even if recovery appends new records. Keep backward scanning available
+through the public API. Restart undo does not use a sequential reverse scan.
+Both scan directions must hide physical end markers and cross segment
+boundaries without skipping or duplicating logical records.
+
+The checkpoint retention boundary accounts for the checkpoint begin record,
+dirty page recovery LSNs and the first LSN of each live transaction. Do not
+retire older segments on the strength of a pending checkpoint. The checkpoint
+end record and the control state selecting that checkpoint must be durable
+before the new boundary takes effect.
+
+The current readers have empty `close()` methods. Analysis and redo do not
+close them. Before introducing reader-owned buffers, file handles or segment
+pins, define the release protocol and update those callers to close readers
+on success and failure, including failures while reading the checkpoint.
+
+Test a long transaction and a dirty page that both predate a checkpoint.
+Force rollover between checkpoint begin and end, crash and restart. Verify
+that redo can start in the older segment, undo can reach the transaction's
+earlier records and a second restart produces the same logical state.
+
 ### Record boundaries
 
 Today the encoded record must fit both one log buffer and one segment's
