@@ -522,9 +522,11 @@ A ReadWriteUpdate latch is an enhanced version that supports an
 additional Update mode lock.
 
 Update mode
-  compatible with Shared mode but incompatible with
-  Update or Exclusive modes. Note that the Shared mode locks are
-  incompatible with Update mode locks.
+  In the factory's three-mode latch, one updater may coexist with multiple
+  readers. Readers and the updater may arrive in either order. When the
+  updater requests Exclusive, new readers must wait for the upgrade.
+  Existing readers can reenter and must release all their holds before
+  the upgrade succeeds.
 
 An Update lock may be upgraded to Exclusive lock, and conversely, an
 Exclusive lock may be downgraded to an Update lock. An Update lock
@@ -533,14 +535,22 @@ may also be downgraded to a Shared lock.
 Implementation and Performance Notes
 ====================================
 
-The SimpleDBM_ Latch interface is designed to be compatible with the
-Java 5.0 ``ReentrantReadWriteLock`` interface. This allows the ``ReadWrite``
-Latch implementation to be based upon the Java primitive.
+The two-mode ``ReadWriteLatch`` uses ``ReentrantReadWriteLock``. Update and
+Exclusive both use its write lock. The two ownership queries therefore
+both return true for the thread holding the write lock. A downgrade to
+Shared takes a read hold before releasing a write hold. Only the owner
+may perform an upgrade or downgrade.
 
-The ``ReadWrite`` Latch is likely to be more efficient than the
-``ReadWriteUpdate`` Latch.
+The factory's three-mode latch queues new requests in arrival order.
+Conversions have priority so that an updater can finish while another
+writer waits. A timeout or interruption removes the pending request, or
+restores the original hold on conversion, and immediately rechecks the
+queue. An interruptible request throws ``InterruptedException`` if interrupted
+before acquisition. If the grant has already won, the caller owns the
+latch and retains its interrupt status. Ordinary waits preserve interrupts
+without repeatedly waking up.
 
-The ``ReadWriteUpdate`` latch implementation uses a subset of the ``LockManager`` implementation
+The ``NewReadWriteUpdateLatch`` implementation uses a subset of the ``LockManager`` implementation
 described later in this document. There are a few differences between the two 
 implementations:
 
@@ -567,10 +577,13 @@ implementations:
 Obtaining a latch instance
 ==========================
 
-SimpleDBM_ implements a factory class for creating Latch objects. The
-factory supports instantiating a ReadWrite latch, or a
-ReadWriteUpdate latch. There is also a default mode which results in
-ReadWrite latch.
+``LatchFactoryImpl.newReadWriteLatch()`` creates the two-mode latch.
+``newReadWriteUpdateLatch()`` and the implementation's ``newLatch()`` both
+create ``NewReadWriteUpdateLatch``. Code that constructed the removed
+``ReadWriteUpdateLatch`` directly should use ``newReadWriteUpdateLatch()``
+and the ``Latch`` interface. The factory implementation permits new readers
+while Update is held until a conflicting request queues. Its ten-second
+timeout also applies to upgrades.
 
 ===========
 Log Manager

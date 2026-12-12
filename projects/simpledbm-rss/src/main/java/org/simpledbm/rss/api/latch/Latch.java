@@ -38,22 +38,19 @@ package org.simpledbm.rss.api.latch;
  * Mutex in purpose, except that a latch supports additional lock modes, such as
  * Shared locks and Update locks.
  * <p>
- * An exclusive latch is incompatible with any other latch. Update latches are
- * compatible with Shared latches, but incompatible with other latch modes. Note
- * that Shared latches are incompatible with Update latches. The behavior of
- * Update latch is deliberately asymmetric to help avoid deadlocks. See p. 409,
- * section 7.8.2 in Transaction Processing: Concepts and Techniques, for a
- * discussion of why this is so.
+ * In the factory's three-mode latch, different threads can hold Shared and
+ * Update together in either acquisition order. Only one thread can hold Update.
+ * Exclusive excludes all other threads. A pending upgrade or queued writer
+ * prevents new readers from bypassing it. Existing holders can reenter.
  * <p>
  * An Update latch can be upgraded to an Exclusive latch. An Exclusive latch can
  * be downgraded to an Update latch, and an Update latch can be downgraded to a
- * Shared latch.
+ * Shared latch. Explicit upgrades and downgrades preserve the hold count.
+ * An interrupted or timed-out upgrade leaves the original Update hold intact.
  * <p>
- * The Latch interface is designed to be compatible with the Java 5.0
- * ReentrantReadWriteLock interface. This allows an implementation based upon
- * the Java primitive. Such an implementation however will not support the
- * Update mode, and may throw UnsupportedOperationException on all functions
- * related to Update modes.
+ * The factory's two-mode latch uses a write lock for both Update and
+ * Exclusive. Upgrading from Update therefore requires no additional lock.
+ * Implementations without Update support may throw UnsupportedOperationException.
  * 
  * @author Dibyendu Majumdar
  * @since 23-Aug-2005
@@ -154,7 +151,9 @@ public interface Latch {
      */
     public void downgradeUpdateLock();
 
+    /** Returns whether the current thread holds Exclusive mode. */
     public boolean isLatchedExclusively();
 
+    /** Returns whether the current thread holds Update mode. */
     public boolean isLatchedForUpdate();
 }

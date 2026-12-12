@@ -51,7 +51,7 @@ public final class LatchFactoryImpl implements LatchFactory {
 
     // Latch Manager messages
     static Message m_EH0001 = new Message('R', 'H', MessageType.ERROR, 1,
-            "Upgrade request {0} is invalid, as there is no prior lock");
+            "Upgrade request {0} requires an update latch held by the caller");
     static Message m_WH0002 = new Message(
             'R',
             'H',

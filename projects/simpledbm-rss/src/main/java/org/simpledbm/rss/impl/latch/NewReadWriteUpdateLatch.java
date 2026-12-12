@@ -189,14 +189,19 @@ public final class NewReadWriteUpdateLatch implements Latch {
         }
     }
 
-    /*
-     * (non-Javadoc)
-     * 
-     * @see org.simpledbm.locking.LockMgr#acquire(java.lang.Object,
-     *      java.lang.Object, org.simpledbm.locking.LockMode,
-     *      org.simpledbm.locking.LockDuration, int)
-     */
-    private final void acquire(LockMode mode, int timeout, boolean upgrade) {
+    private void acquire(LockMode mode, int timeout, boolean upgrade) {
+        try {
+            acquire(mode, timeout, upgrade, false);
+        } catch (InterruptedException impossible) {
+            throw new AssertionError(impossible);
+        }
+    }
+
+    private void acquire(LockMode mode, int timeout, boolean upgrade,
+            boolean interruptible) throws InterruptedException {
+        if (interruptible && Thread.interrupted()) {
+            throw new InterruptedException();
+        }
 
         LockParams parms = new LockParams();
         parms.owner = Thread.currentThread();
@@ -206,7 +211,7 @@ public final class NewReadWriteUpdateLatch implements Latch {
 
         LockState lockState = new LockState(parms);
 
-        doAcquire(lockState);
+        doAcquire(lockState, interruptible);
     }
 
     @Override
@@ -218,7 +223,8 @@ public final class NewReadWriteUpdateLatch implements Latch {
     /**
      * Acquires a lock in the specified mode.
      */
-    private void doAcquire(LockState lockState) {
+    private void doAcquire(LockState lockState, boolean interruptible)
+            throws InterruptedException {
 
         if (debugEnabled) {
             log.debug(getClass(), "doAcquire",
@@ -235,6 +241,12 @@ public final class NewReadWriteUpdateLatch implements Latch {
              * 3. Else check if requesting thread already has a lock request.
              */
             lockState.lockRequest = find(lockState.parms.owner);
+            if (lockState.parms.upgrade && (lockState.lockRequest == null
+                    || lockState.lockRequest.mode != LockMode.UPDATE)) {
+                exceptionHandler.errorThrow(getClass(), "doAcquire",
+                        new LatchException(new MessageInstance(
+                                LatchFactoryImpl.m_EH0001, lockState.parms)));
+            }
 
             if (lockState.lockRequest == null) {
                 if (handleNewRequest(lockState)) {
@@ -253,17 +265,35 @@ public final class NewReadWriteUpdateLatch implements Latch {
         SimpleTimer timer = new SimpleTimer((lockState.parms.timeout < 0) ? -1
                 : TimeUnit.NANOSECONDS.convert(lockState.parms.timeout,
                         TimeUnit.SECONDS));
-        for (;;) {
-            timer.await();
-            synchronized (this) {
-                if (lockState.lockRequest.status == LockRequestStatus.WAITING
-                        || lockState.lockRequest.status == LockRequestStatus.CONVERTING) {
-                    if (!timer.isExpired()) {
-                        continue;
+        boolean restoreInterrupt = false;
+        try {
+            for (;;) {
+                timer.await();
+                synchronized (this) {
+                    // A grant wins a race with cancellation. Leave any interrupt set.
+                    if (lockState.lockRequest.status == LockRequestStatus.GRANTED) {
+                        return;
+                    }
+                    if (Thread.interrupted()) {
+                        if (interruptible) {
+                            cancelWait(lockState);
+                            throw new InterruptedException();
+                        }
+                        // Clear the flag while parked to avoid spinning.
+                        restoreInterrupt = true;
+                    }
+                    if (timer.isExpired()) {
+                        cancelWait(lockState);
+                        exceptionHandler.warnAndThrow(getClass(), "doAcquire",
+                                new LatchException(new MessageInstance(
+                                        LatchFactoryImpl.m_EH0006, lockState.parms)));
+                        return;
                     }
                 }
-                handleWaitResult(lockState);
-                return;
+            }
+        } finally {
+            if (restoreInterrupt) {
+                Thread.currentThread().interrupt();
             }
         }
     }
@@ -273,7 +303,7 @@ public final class NewReadWriteUpdateLatch implements Latch {
      */
     private LockRequest find(Object owner) {
         for (LockRequest req : queue) {
-            if (req.owner == owner || req.owner.equals(owner)) {
+            if (req.owner == owner) {
                 return req;
             }
         }
@@ -292,15 +322,6 @@ public final class NewReadWriteUpdateLatch implements Latch {
             log.debug(getClass(), "handleNewRequest",
                     "SIMPLEDBM-DEBUG: New request by thread "
                             + lockState.parms.owner);
-        }
-
-        if (lockState.parms.upgrade) {
-            /*
-             * An upgrade request without a prior lock request is an error.
-             */
-            exceptionHandler.errorThrow(this.getClass(),
-                    "handleNewRequest", new LatchException(new MessageInstance(
-                            LatchFactoryImpl.m_EH0001, lockState.parms)));
         }
 
         /*
@@ -483,47 +504,21 @@ public final class NewReadWriteUpdateLatch implements Latch {
         }
     }
 
-    /**
-     * Handles the result of a lock wait.
-     */
-    private void handleWaitResult(LockState lockState) {
-        LockRequestStatus lockRequestStatus = lockState.lockRequest.status;
-        if (lockRequestStatus == LockRequestStatus.GRANTED) {
-            /*
-             * 9. If after the wait, the lock has been granted, then return
-             * success.
-             */
-            if (debugEnabled) {
-                log.debug(getClass(), "handleWaitResult",
-                        "SIMPLEDBM-DEBUG: Woken up, and lock granted");
-            }
-            return;
-        }
-
-        /* 10. Else return failure. */
-        if (debugEnabled) {
-            log.debug(getClass(), "handleWaitResult",
-                    "SIMPLEDBM-DEBUG: Woken up, and lock failed");
-        }
-
-        if (!lockState.converting) {
-            /* If not converting the delete the newly created request. */
-            queueRemove(lockState.lockRequest);
-            if (queueIsEmpty()) {
-                grantedMode = LockMode.NONE;
-            }
+    /** Cancel under the latch monitor, retaining the original hold on conversion. */
+    private void cancelWait(LockState state) {
+        if (state.converting) {
+            state.lockRequest.status = LockRequestStatus.GRANTED;
+            state.lockRequest.convertMode = state.lockRequest.mode;
+            state.lockRequest.upgrading = false;
+            state.lockRequest.waitingThread = state.prevThread;
         } else {
-            /* If converting, then restore old status */
-            lockState.lockRequest.status = LockRequestStatus.GRANTED;
-            lockState.lockRequest.convertMode = lockState.lockRequest.mode;
-            lockState.lockRequest.waitingThread = lockState.prevThread;
+            queueRemove(state.lockRequest);
         }
-        exceptionHandler.warnAndThrow(this.getClass(),
-                "handleWaitResult", new LatchException(new MessageInstance(
-                        LatchFactoryImpl.m_EH0006, lockState.parms)));
+        // Removing a blocked head can make later requests immediately eligible.
+        grantWaiters();
     }
 
-    private void grantWaiters(ReleaseAction action) {
+    private void grantWaiters() {
         /*
          * 9. Recalculate granted mode by calculating max mode amongst all
          * granted (including conversion) requests. If a conversion request
@@ -733,7 +728,7 @@ public final class NewReadWriteUpdateLatch implements Latch {
          * 9. Recalculate granted mode by calculating max mode amongst all
          * granted (including conversion) requests. 
          */
-        grantWaiters(lockState.parms.action);
+        grantWaiters();
         return released;
     }
 
@@ -770,11 +765,7 @@ public final class NewReadWriteUpdateLatch implements Latch {
         return queue.getLast();
     }
 
-    boolean queueIsEmpty() {
-        return queue.isEmpty();
-    }
 
-//    LinkedList<LockRequest> getQueue() {
     SimpleLinkedList<LockRequest> getQueue() {
         return queue;
     }
@@ -793,7 +784,7 @@ public final class NewReadWriteUpdateLatch implements Latch {
 
         volatile LockMode convertMode;
 
-        volatile short count = 1;
+        volatile int count = 1;
 
         final Object owner;
 
@@ -837,7 +828,7 @@ public final class NewReadWriteUpdateLatch implements Latch {
     }
 
     public void exclusiveLockInterruptibly() throws InterruptedException {
-        acquire(LockMode.EXCLUSIVE, LOCK_TIMEOUT, false);
+        acquire(LockMode.EXCLUSIVE, LOCK_TIMEOUT, false, true);
     }
 
     public boolean isLatchedExclusively() {
@@ -853,7 +844,7 @@ public final class NewReadWriteUpdateLatch implements Latch {
     }
 
     public void sharedLockInterruptibly() throws InterruptedException {
-        acquire(LockMode.SHARED, LOCK_TIMEOUT, false);
+        acquire(LockMode.SHARED, LOCK_TIMEOUT, false, true);
     }
 
     public boolean tryExclusiveLock() {
@@ -909,7 +900,7 @@ public final class NewReadWriteUpdateLatch implements Latch {
     }
 
     public void updateLockInterruptibly() throws InterruptedException {
-        acquire(LockMode.UPDATE, LOCK_TIMEOUT, false);
+        acquire(LockMode.UPDATE, LOCK_TIMEOUT, false, true);
     }
 
     public void upgradeUpdateLock() {
@@ -917,6 +908,6 @@ public final class NewReadWriteUpdateLatch implements Latch {
     }
 
     public void upgradeUpdateLockInterruptibly() throws InterruptedException {
-        upgradeUpdateLock();
+        acquire(LockMode.EXCLUSIVE, LOCK_TIMEOUT, true, true);
     }
 }

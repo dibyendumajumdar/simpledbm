@@ -104,32 +104,38 @@ public final class ReadWriteLatch implements Latch {
     }
 
     public boolean tryUpgradeUpdateLock() {
-        assert lock.isWriteLocked();
-        return true;
+        return lock.isWriteLockedByCurrentThread();
+    }
+
+    private void requireWriteOwner() {
+        if (!lock.isWriteLockedByCurrentThread()) {
+            throw new IllegalMonitorStateException("Caller does not hold the write latch");
+        }
     }
 
     public void upgradeUpdateLock() {
-        assert lock.isWriteLocked();
+        requireWriteOwner();
     }
 
     public void upgradeUpdateLockInterruptibly() {
-        assert lock.isWriteLocked();
+        requireWriteOwner();
     }
 
     public void downgradeExclusiveLock() {
-        assert lock.isWriteLocked();
+        requireWriteOwner();
     }
 
     public void downgradeUpdateLock() {
+        requireWriteOwner();
         rlock.lock();
         wlock.unlock();
     }
 
     public boolean isLatchedExclusively() {
-        return lock.isWriteLocked();
+        return lock.isWriteLockedByCurrentThread();
     }
 
     public boolean isLatchedForUpdate() {
-        return lock.isWriteLocked();
+        return lock.isWriteLockedByCurrentThread();
     }
 }

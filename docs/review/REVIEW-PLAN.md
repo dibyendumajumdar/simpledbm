@@ -18,7 +18,7 @@ then link it in the table and update its status as work progresses.
 | Order | Package | Component and review focus | Review | Status |
 | --- | --- | --- | --- | --- |
 | 1 | `st` | Storage containers, factory and manager. File I/O, durability, locking and resource ownership | [st.md](st.md) | First pass complete, follow-ups recorded |
-| 2 | `latch` | Latch compatibility, ownership, upgrades, downgrades and wakeups | `latch.md` | Pending |
+| 2 | `latch` | Latch compatibility, ownership, upgrades, downgrades and wakeups | [latch.md](latch.md) | First pass complete, follow-ups recorded |
 | 3 | `wal` | Write-ahead logging. Log sequence numbers, flush ordering, rollover and restart | `wal.md` | Pending |
 | 4 | `pm` | Page identity, serialization, checksums and page I/O | `pm.md` | Pending |
 | 5 | `sp` | Slotted pages. Slot reuse, compaction and free space accounting | `sp.md` | Pending |
