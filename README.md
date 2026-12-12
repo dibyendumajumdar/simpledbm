@@ -5,6 +5,19 @@ a very small footprint and can be embedded in the address space of an
 application. It provides a simple programming API, which can be learned
 very quickly. A simple network API is available for remote access.
 
+## Building from source ##
+
+The development branch requires **Java 25** to build and run. Set `JAVA_HOME`
+to a JDK 25 installation and run Maven 3.9 from the repository root.
+
+```sh
+mvn -f build/pom.xml verify
+```
+
+Applications on older Java versions can continue using their existing
+SimpleDBM release. See the [build instructions](docs/overview.rst#build-instructions)
+for module selection and individual tests.
+
 ## Features ##
 SimpleDBM has the following features:
   1. **Transactional** - SimpleDBM fully supports ACID transactions. SimpleDBM uses a STEAL/NO-FORCE buffer management strategy for transactions; SimpleDBM's Transaction Manager implements the [ARIES algorithm](https://en.wikipedia.org/wiki/Algorithms_for_Recovery_and_Isolation_Exploiting_Semantics).

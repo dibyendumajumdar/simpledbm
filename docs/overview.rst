@@ -107,7 +107,7 @@ of this language.
 Third party libraries
 ---------------------
 
-SimpleDBM uses the Java 8 standard library and has no external runtime
+SimpleDBM uses the Java 25 standard library and has no external runtime
 dependencies. The Maven build uses JUnit 4.13.2 for tests.
 
 ===============
@@ -188,8 +188,11 @@ Build Instructions
 Pre-requisites
 --------------
 
-Use Maven_ 3.9 and a JDK. The project targets Java 8. A tested combination
-is Maven 3.9.9 with JDK 17. Run the commands below from the repository root.
+Use Maven_ 3.9 with JDK 25. Set ``JAVA_HOME`` to the JDK installation and
+confirm the Java version with ``mvn -version``. Run the commands below from
+the repository root. Java 25 is also the minimum runtime for the resulting
+JARs. Applications on older JVMs should stay on a compatible earlier release.
+
 The first build needs access to Maven Central or a populated local cache.
 
 .. _Maven: https://maven.apache.org/
@@ -197,6 +200,9 @@ The first build needs access to Maven Central or a populated local cache.
 Clone the project with Git and import ``build/pom.xml`` as a multi-module
 Maven project in your IDE. This parent POM manages dependency versions,
 compiler settings and plugins for all eight modules.
+
+The four Maven projects under ``samples/`` also target Java 25 but build
+separately against SimpleDBM 1.0.23. The main build does not run them.
 
 Maven commands
 --------------
