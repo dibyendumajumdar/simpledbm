@@ -46,6 +46,37 @@ build directory. Run from the repository root with
 mvn -B -o -f build/pom.xml -pl :simpledbm-rss -am "-Dtest=TestLockQueues,TestLockManager,TestPage,TestSlottedPage,TestBufferManager,TestTransactionManager2,TestBTreeManager,TestTupleManager,TestServer,TestFreeSpaceManager,TestWalContract" "-Dsurefire.failIfNoSpecifiedTests=false" test
 ```
 
+## LOCK-008 — Ordering concurrent tests
+
+[TestLockManager](../../projects/simpledbm-rss/src/test/java/org/simpledbm/rss/impl/locking/TestLockManager.java)
+used fixed sleeps to guess when another thread had requested a lock. A slow
+worker could miss the intended ordering. The downgrade test could also pass
+without either reader waiting because shared requests are compatible with
+an update holder.
+
+Both lock test classes now use [LockTestCase](../../projects/simpledbm-rss/src/test/java/org/simpledbm/rss/impl/locking/LockTestCase.java).
+The test waits for the expected owner, target and mode in `beforeLockWait`,
+then calls `findLock` to pass through the same bucket monitor after waiter
+registration. Worker failures propagate through futures. The stress tests
+coordinate their start with latches and bound completion waits.
+
+- The downgrade test starts with an exclusive grant. A separate immediate
+  probe checks shared/update compatibility. The previously disabled instant
+  wait test now exercises a blocking request followed by a downgrade.
+- The three-owner test checks conversion priority, reference counts and
+  writer precedence over a later reader. Deadlock tests require exactly
+  one victim and a successful survivor. One exercises the scheduled detector.
+- No lock test uses `Thread.sleep`. Deadlines bound failures. The timeout
+  cases and scheduled detector still exercise real elapsed time.
+
+All 25 tests passed on JDK 25. Five further consecutive runs with assertions
+enabled and `-XX:ActiveProcessorCount=2` passed all 125 executions. This
+follow-up changed only tests and review notes. To reproduce the focused run, use
+
+```powershell
+mvn -B -o -f build/pom.xml -pl :simpledbm-rss -am "-Dtest=TestLockManager,TestLockQueues" "-Dsurefire.failIfNoSpecifiedTests=false" test
+```
+
 ## Follow-ups and portability
 
 - During `tx`, check rollback after deadlock, especially preservation of

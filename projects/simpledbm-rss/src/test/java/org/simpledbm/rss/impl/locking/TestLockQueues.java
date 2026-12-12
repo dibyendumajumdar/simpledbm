@@ -31,70 +31,19 @@
  */
 package org.simpledbm.rss.impl.locking;
 
-import java.util.Properties;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
 import org.simpledbm.common.api.locking.LockMode;
-import org.simpledbm.junit.BaseTestCase;
-import org.simpledbm.rss.api.locking.LockDeadlockException;
 import org.simpledbm.rss.api.locking.LockDuration;
-import org.simpledbm.rss.api.locking.LockManager;
 import org.simpledbm.rss.api.locking.LockTimeoutException;
-import org.simpledbm.rss.impl.latch.LatchFactoryImpl;
 
 import static org.simpledbm.common.api.locking.LockMode.EXCLUSIVE;
 import static org.simpledbm.common.api.locking.LockMode.SHARED;
 import static org.simpledbm.rss.api.locking.LockDuration.MANUAL_DURATION;
 
-public class TestLockQueues extends BaseTestCase {
-    private final LinkedBlockingQueue<Object> queued = new LinkedBlockingQueue<>();
-    private final CountDownLatch deadlock = new CountDownLatch(1);
-    private LockManagerImpl locks;
-    private ExecutorService workers;
-
-    @Override
-    protected void setUp() throws Exception {
-        super.setUp();
-        locks = new LockManagerImpl(platform.getPlatformObjects(LockManager.LOGGER_NAME),
-                new LatchFactoryImpl(platform, new Properties()), new Properties());
-        locks.addLockEventListener((owner, target, mode) -> queued.add(owner));
-        workers = Executors.newCachedThreadPool();
-    }
-
-    @Override
-    protected void tearDown() throws Exception {
-        try {
-            workers.close();
-        } finally {
-            super.tearDown();
-        }
-    }
-
-    private Future<Boolean> waitForLock(int owner, int target, LockMode mode,
-            LockDuration duration, int seconds) throws Exception {
-        Future<Boolean> result = workers.submit(() -> {
-            try {
-                return locks.acquire(owner, target, mode, duration, seconds);
-            } catch (LockDeadlockException victim) {
-                deadlock.countDown();
-                for (Object held : locks.getLocks(owner, null)) {
-                    locks.release(owner, held, true);
-                }
-                throw victim;
-            }
-        });
-        assertEquals(owner, queued.poll(3, TimeUnit.SECONDS));
-        // Synchronize with the end of the registration under the bucket monitor.
-        locks.findLock(owner, target);
-        return result;
-    }
-
+public class TestLockQueues extends LockTestCase {
     public void testResizeWithCollisions() {
         for (int n = 0; n < 50; n++) {
             locks.acquire(1, n * 53, EXCLUSIVE, MANUAL_DURATION, 0);
@@ -187,27 +136,14 @@ public class TestLockQueues extends BaseTestCase {
         locks.acquire(4, 20, SHARED, MANUAL_DURATION, 0);
         locks.acquire(1, 10, SHARED, MANUAL_DURATION, 0);
         locks.acquire(2, 20, SHARED, MANUAL_DURATION, 0);
-        Future<Boolean> first = waitForLock(1, 20, EXCLUSIVE, MANUAL_DURATION, 4);
-        Future<Boolean> second = waitForLock(2, 10, EXCLUSIVE, MANUAL_DURATION, 4);
-        // A scan can skip a busy global latch while a waiter is parking.
-        // Keep both unrelated holders until the detector has actually run.
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
-        do {
-            locks.detectDeadlocks();
-        } while (!deadlock.await(10, TimeUnit.MILLISECONDS) && System.nanoTime() < deadline);
-        locks.release(3, 10, true);
-        locks.release(4, 20, true);
-        int victims = 0;
-        for (int owner = 1; owner <= 2; owner++) {
-            try {
-                assertTrue((owner == 1 ? first : second).get(6, TimeUnit.SECONDS));
-            } catch (ExecutionException e) {
-                assertTrue(e.toString(), e.getCause() instanceof LockDeadlockException);
-                victims++;
-            } finally {
-                locks.release(owner, owner * 10, true);
-            }
+        Future<Boolean> first = waitForLock(1, 20, EXCLUSIVE, MANUAL_DURATION, 10);
+        Future<Boolean> second = waitForLock(2, 10, EXCLUSIVE, MANUAL_DURATION, 10);
+        try {
+            detectCycle();
+        } finally {
+            locks.release(3, 10, true);
+            locks.release(4, 20, true);
         }
-        assertEquals(1, victims);
+        assertSingleVictim(first, second);
     }
 }
