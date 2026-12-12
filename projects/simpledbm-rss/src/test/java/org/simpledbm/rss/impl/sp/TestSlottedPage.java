@@ -41,6 +41,7 @@ import org.simpledbm.common.impl.registry.ObjectRegistryImpl;
 import org.simpledbm.common.util.ByteString;
 import org.simpledbm.junit.BaseTestCase;
 import org.simpledbm.rss.api.latch.LatchFactory;
+import org.simpledbm.rss.api.pm.PageException;
 import org.simpledbm.rss.api.pm.PageId;
 import org.simpledbm.rss.api.pm.PageManager;
 import org.simpledbm.rss.api.sp.SlottedPageManager;
@@ -103,27 +104,41 @@ public class TestSlottedPage extends BaseTestCase {
         }
     }
 
-    public void testInsertItems() throws Exception {
-        SlottedPageImpl.TESTING = true;
+    private SlottedPageImpl page;
+    private PageManager pageFactory;
+    private StorageManager storageManager;
+
+    @Override
+    protected void setUp() throws Exception {
+        super.setUp();
         Properties properties = new Properties();
-        properties.setProperty("logging.properties.file",
-                "classpath:simpledbm.logging.properties");
-        properties.setProperty("logging.properties.type", "log4j");
-//        final Platform platform = new PlatformImpl(properties);
         final ObjectRegistry objectFactory = new ObjectRegistryImpl(platform,
                 properties);
-        //		final StorageContainerFactory storageFactory = new FileStorageContainerFactory();
-        final StorageManager storageManager = new StorageManagerImpl(platform,
+        storageManager = new StorageManagerImpl(platform,
                 properties);
         final LatchFactory latchFactory = new LatchFactoryImpl(platform,
                 properties);
-        final PageManager pageFactory = new PageManagerImpl(platform,
+        // Leave 200 bytes for the directory and records without changing global state.
+        pageFactory = new PageManagerImpl(platform, 236,
                 objectFactory, storageManager, latchFactory, properties);
         final SlottedPageManager spmgr = new SlottedPageManagerImpl(platform,
                 objectFactory, pageFactory, properties);
-        SlottedPageImpl page = (SlottedPageImpl) pageFactory.getInstance(spmgr
+        page = (SlottedPageImpl) pageFactory.getInstance(spmgr
                 .getPageType(), new PageId());
         page.latchExclusive();
+    }
+
+    @Override
+    protected void tearDown() throws Exception {
+        try {
+            page.unlatchExclusive();
+            storageManager.shutdown();
+        } finally {
+            super.tearDown();
+        }
+    }
+
+    public void testInsertItems() throws Exception {
         StringItem item = new StringItem(
                 "Dibyendu Majumdar, This is pretty cool");
         assertEquals(page.getFreeSpace(), page.getSpace());
@@ -193,6 +208,159 @@ public class TestSlottedPage extends BaseTestCase {
         assertEquals(page.getFlags(2), 6);
         printItems(page);
         System.out.println(page.toString());
-        SlottedPageImpl.TESTING = false;
+    }
+
+    public void testReuseFirstDeletedSlot() {
+        page.insert(new StringItem("first"));
+        page.insert(new StringItem("middle"));
+        page.insert(new StringItem("last"));
+        page.delete(2);
+        page.delete(0);
+        page.delete(0);
+        int free = page.getFreeSpace();
+        StringItem replacement = new StringItem("new");
+        page.insert(replacement);
+        assertEquals(free - replacement.getStoredLength(), page.getFreeSpace());
+        assertEquals(3, page.getNumberOfSlots());
+        assertEquals(1, page.getDeletedSlots());
+        assertEquals("new", page.get(0, stringItemFactory).toString());
+        assertEquals("middle", page.get(1, stringItemFactory).toString());
+        assertTrue(page.isSlotDeleted(2));
+    }
+
+    private StringItem sized(int length) {
+        return new StringItem("x".repeat(length - new StringItem("").getStoredLength()));
+    }
+
+    public void testExactFitAndReload() {
+        page.insert(sized(70));
+        page.insertAt(0, new StringItem("keep"), false);
+        page.setFlags(0, (short) 7);
+        page.setSpaceMapPageNumber(42);
+        page.delete(1);
+        int free = page.getFreeSpace();
+        assertThrowsPageError(2, () -> page.insertAt(1, sized(free + 1), true));
+        page.insertAt(1, sized(free), false);
+        assertEquals(0, page.getFreeSpace());
+        page.insertAt(0, new StringItem("same"), true);
+        SlottedPageImpl copy = reload(image());
+        assertEquals(0, copy.getFreeSpace());
+        assertEquals(2 * page.getSlotOverhead(), copy.getHighWaterMark());
+        assertEquals(42, copy.getSpaceMapPageNumber());
+        assertEquals(7, copy.getFlags(0));
+        assertEquals("same", copy.get(0, stringItemFactory).toString());
+        assertEquals(sized(free).toString(), copy.get(1, stringItemFactory).toString());
+    }
+
+    private void assertThrowsPageError(int code, Runnable action) {
+        try {
+            action.run();
+            fail("Expected page error " + code);
+        } catch (PageException e) {
+            assertEquals(code, e.getErrorCode());
+        }
+    }
+
+    public void testInvalidLengths() {
+        for (int length : new int[] {0, -1, Integer.MAX_VALUE}) {
+            Storable invalid = new StringItem("") {
+                public int getStoredLength() { return length; }
+                public void store(ByteBuffer bb) { fail("Invalid length accepted"); }
+            };
+            assertThrowsPageError(1, () -> page.insert(invalid));
+            assertThrowsPageError(2, () -> page.insertAt(0, invalid, false));
+            assertEquals(0, page.getNumberOfSlots());
+            assertEquals(page.getSpace(), page.getFreeSpace());
+        }
+    }
+
+    public void testFailedReplacement() {
+        StringItem original = sized(page.getSpace() - page.getSlotOverhead());
+        page.insert(original);
+        page.setFlags(0, (short) 5);
+        Storable broken = new StringItem("bad") {
+            public void store(ByteBuffer bb) {
+                bb.put((byte) 1);
+                throw new IllegalStateException("Injected failure");
+            }
+        };
+        try {
+            page.insertAt(0, broken, true);
+            fail("Expected serializer failure");
+        } catch (IllegalStateException expected) {
+            assertEquals("Injected failure", expected.getMessage());
+        }
+        assertEquals(0, page.getFreeSpace());
+        assertEquals(5, page.getFlags(0));
+        assertEquals(original.toString(), page.get(0, stringItemFactory).toString());
+    }
+
+    public void testFailedInsertAndSlotBounds() {
+        page.insert(new StringItem("keep"));
+        int free = page.getFreeSpace();
+        StringItem broken = new StringItem("bad") {
+            public void store(ByteBuffer bb) {
+                bb.clear();
+                bb.put(getStoredLength(), (byte) 1);
+            }
+        };
+        try {
+            page.insertAt(0, broken, false);
+            fail("Write beyond the slot should have failed");
+        } catch (IndexOutOfBoundsException expected) {
+            assertEquals(free, page.getFreeSpace());
+            assertEquals(1, page.getNumberOfSlots());
+        }
+        page.get(0, bb -> {
+            assertTrue(bb.isReadOnly());
+            assertEquals(0, bb.position());
+            assertEquals(page.getDataLength(0), bb.capacity());
+            return new StringItem(bb);
+        });
+        assertEquals("keep", page.get(0, stringItemFactory).toString());
+    }
+
+    public void testPurgeAndReuseAfterReload() {
+        page.insert(new StringItem("a"));
+        page.insert(new StringItem("b"));
+        page.insert(new StringItem("c"));
+        page.delete(1);
+        page.purge(0);
+        SlottedPageImpl copy = reload(image());
+        copy.latchExclusive();
+        try {
+            copy.insert(new StringItem("d"));
+            assertEquals(0, copy.getDeletedSlots());
+            assertEquals("d", copy.get(0, stringItemFactory).toString());
+            assertEquals("c", copy.get(1, stringItemFactory).toString());
+            assertEquals(copy.getSpace(), copy.getFreeSpace()
+                    + copy.getSlotLength(0) + copy.getSlotLength(1));
+        } finally {
+            copy.unlatchExclusive();
+        }
+    }
+
+    private ByteBuffer image() {
+        ByteBuffer bytes = ByteBuffer.allocate(pageFactory.getUsablePageSize());
+        page.store(bytes);
+        return bytes.flip();
+    }
+
+    private SlottedPageImpl reload(ByteBuffer bytes) {
+        return new SlottedPageImpl(platform.getPlatformObjects(SlottedPageManager.LOGGER_NAME),
+                pageFactory, page.getPageId(), bytes);
+    }
+
+    public void testInvalidDirectory() {
+        page.insert(new StringItem("one"));
+        page.insert(new StringItem("two"));
+        // Offsets exclude the page manager's eight-byte checksum.
+        assertThrowsPageError(5, () -> reload(image().putShort(14, (short) 1)));
+        assertThrowsPageError(5, () -> reload(image().putInt(20, 0)));
+        assertThrowsPageError(5, () -> reload(image().putShort(28, (short) 1)));
+        ByteBuffer overlapping = image();
+        overlapping.putShort(34, overlapping.getShort(28));
+        assertThrowsPageError(5, () -> reload(overlapping));
+        assertThrowsPageError(5, () -> reload(image().putShort(12, Short.MAX_VALUE)));
     }
 }

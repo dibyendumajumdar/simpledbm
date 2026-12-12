@@ -33,6 +33,7 @@ package org.simpledbm.rss.impl.sp;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.BitSet;
 
 import org.simpledbm.common.api.exception.ExceptionHandler;
 import org.simpledbm.common.api.platform.PlatformObjects;
@@ -88,13 +89,13 @@ public final class SlottedPageImpl extends SlottedPage implements Dumpable {
 
     // Slotted Page Manager
     static Message m_EO0001 = new Message('R', 'O', MessageType.ERROR, 1,
-            "Cannot insert item {0} into page {1} due to lack of space");
+            "Cannot insert item {0} into page {1} due to invalid length or insufficient space");
     static Message m_EO0002 = new Message(
             'R',
             'O',
             MessageType.ERROR,
             2,
-            "Cannot insert item {0} of size {3} into page at slot {2} due to lack of space: page contents = {1}");
+            "Cannot insert item {0} of size {3} into page at slot {2} due to invalid length or insufficient space: page contents = {1}");
     static Message m_EO0003 = new Message('R', 'O', MessageType.ERROR, 3,
             "Cannot access item at slot {0}, number of slots in page is {1}");
     static Message m_EO0004 = new Message('R', 'O', MessageType.ERROR, 4,
@@ -311,25 +312,48 @@ public final class SlottedPageImpl extends SlottedPage implements Dumpable {
         bb.put(data);
     }
 
+    private void invalidPage() {
+        // The directory may not yet exist, so do not format the entire page.
+        exceptionHandler.errorThrow(getClass(), "validate",
+                new PageException(new MessageInstance(m_EO0005, getPageId())));
+    }
+
     private void validatePageHeader() {
         if (numberOfSlots < 0 || numberOfSlots > getMaximumSlots()
-                || freeSpace < 0 || freeSpace > getSpace() || highWaterMark < 0
+                || deletedSlots < 0 || deletedSlots > numberOfSlots
+                || freeSpace < 0 || freeSpace > getSpace()
+                || highWaterMark < numberOfSlots * Slot.SIZE
                 || highWaterMark > getSpace()) {
-            exceptionHandler.errorThrow(this.getClass(), "validate",
-                    new PageException(new MessageInstance(m_EO0005, this)));
+            invalidPage();
         }
     }
 
     private void validatePageSize() {
-        int length = 0;
-        for (int i = 0; i < getNumberOfSlots(); i++) {
-            length += getSlotLength(i);
+        int length = numberOfSlots * Slot.SIZE;
+        int deleted = 0;
+        BitSet occupied = numberOfSlots > 1 ? new BitSet(getSpace() - highWaterMark) : null;
+        for (Slot slot : slotTable) {
+            int size = slot.getLength();
+            if (size == 0) {
+                deleted++;
+                continue;
+            }
+            int start = slot.getOffset();
+            if (size < 0 || start < highWaterMark || start + size > getSpace()) {
+                invalidPage();
+            }
+            if (occupied != null) {
+                int from = start - highWaterMark;
+                int overlap = occupied.nextSetBit(from);
+                if (overlap >= 0 && overlap < from + size) {
+                    invalidPage();
+                }
+                occupied.set(from, from + size);
+            }
+            length += size;
         }
-        length += freeSpace;
-        if (length != getSpace()) {
-            exceptionHandler.errorThrow(this.getClass(),
-                    "validatePageSize", new PageException(new MessageInstance(
-                            m_EO0005, this)));
+        if (deleted != deletedSlots || length + freeSpace != getSpace()) {
+            invalidPage();
         }
     }
 
@@ -368,13 +392,6 @@ public final class SlottedPageImpl extends SlottedPage implements Dumpable {
         spaceMapPageNumber = -1;
         data = new byte[getSpace()];
         slotTable = new ArrayList<Slot>();
-    }
-
-    /**
-     * Calculates the total size of a slot with a given data length.
-     */
-    private int calculateSlotLength(int dataLen) {
-        return dataLen + Slot.SIZE;
     }
 
     /**
@@ -420,7 +437,7 @@ public final class SlottedPageImpl extends SlottedPage implements Dumpable {
                     break;
                 }
             }
-            if (slotNumber != numberOfSlots) {
+            if (slotNumber == numberOfSlots) {
                 exceptionHandler.errorThrow(this.getClass(),
                         "findInsertionPoint", new PageException(
                                 new MessageInstance(m_EO0006)));
@@ -431,212 +448,83 @@ public final class SlottedPageImpl extends SlottedPage implements Dumpable {
         return slotNumber;
     }
 
-    /**
-     * Find the insertion point for a slot of specified length. If we have
-     * enough space, return a slot object, else, return null. Set slot.offset to
-     * the start of the space. Note that this method is called when we already
-     * know that there is enough space for the slot, but we do not know whether
-     * there is enough contiguous space.
-     * 
-     * @return Null if there is not enough contiguous space, a Slot object
-     *         otherwise.
-     */
-    private Slot findSpace(int slotNumber, int length, int flags) {
-        /* To find space between slots we would have to carry out some
-         * expensive computation. First, we would have to sort the slots in
-         * the order of slot.offset, and then scan for the largest chunk.
-         * To avoid doing this, we can take the space unused after the last
-         * slot, but this means that we will not use any "holes" between slots
-         * until the entire page is reorganised.
-         */
-
-        int start_pos = 0;
-        int first_avail_pos = 0;
-
-        /* start_pos denotes where the tuple will start. */
-        start_pos = highWaterMark - length;
-
-        if (slotNumber == numberOfSlots || !isSlotDeleted(slotNumber)) {
-            /* We have to allow for an extra offset */
-            first_avail_pos = Slot.SIZE * (numberOfSlots + 1);
-        } else {
-            first_avail_pos = Slot.SIZE * numberOfSlots;
-        }
-
-        //		if (debug > 2) {
-        //			debugout << Thread::getCurrentThread()->getName() <<
-        //				": TupleMgr.findContiguousSpace: First available pos = " << first_avail_pos <<
-        //				", tuple start pos = " << start_pos << "\n";
-        //		}
-
-        if (start_pos < first_avail_pos) {
-            /* Not enough contiguous space */
-            return null;
-        }
-
-        Slot slot = new Slot(flags, start_pos, length);
-
-        return slot;
-    }
-
-    /**
-     * Add the slot to the specified slotnumber. Handles following cases:
-     * <ol>
-     * <li>A new slot to be added at the end.</li>
-     * <li>A deleted slot being reused.</li>
-     * <li>A new slot being inserted into the middle of the slot table. This
-     * causes existing slots to move right.</li>
-     * </ol>
-     */
-    private void addSlot(int slotNumber, Storable item, Slot slot) {
-        if (slotNumber == numberOfSlots) {
-            numberOfSlots++;
-            slotTable.ensureCapacity(numberOfSlots);
-            slotTable.add(slotNumber, slot);
-            freeSpace -= calculateSlotLength(slot.getLength());
-        } else {
-            if (isSlotDeleted(slotNumber)) {
-                // deleted slot being reused
-                deletedSlots--;
-                slotTable.set(slotNumber, slot);
-                freeSpace -= slot.getLength();
-            } else {
-                // if in insert mode, shift existing tuples to the right
-                numberOfSlots++;
-                slotTable.ensureCapacity(numberOfSlots);
-                slotTable.add(slotNumber, slot);
-                freeSpace -= calculateSlotLength(slot.getLength());
-            }
-        }
-        highWaterMark -= slot.getLength();
-        ByteBuffer bb = ByteBuffer.wrap(data, slot.getOffset(), slot
-                .getLength());
-        item.store(bb);
-    }
-
-    /**
-     * Get rid of holes.
-     */
-    private void defragment() {
-        byte[] newdata = new byte[getSpace()];
-        highWaterMark = freeSpace = getSpace();
-        freeSpace -= (Slot.SIZE * numberOfSlots);
-        for (int slotNumber = 0; slotNumber < numberOfSlots; slotNumber++) {
-            if (isSlotDeleted(slotNumber)) {
-                continue;
-            }
-            Slot slot = slotTable.get(slotNumber);
-            int startPos = highWaterMark - slot.getLength();
-            System.arraycopy(data, slot.getOffset(), newdata, startPos, slot
-                    .getLength());
-            slotTable.set(slotNumber, new Slot(slot.getFlags(), startPos, slot
-                    .getLength()));
-            highWaterMark -= slot.getLength();
-            freeSpace -= slot.getLength();
-        }
-        data = newdata;
-    }
-
-    private boolean hasSpace(int slotNumber, int len) {
-        if (slotNumber == numberOfSlots) {
-            return freeSpace >= calculateSlotLength(len);
-        } else {
-            return freeSpace >= len;
-        }
-    }
-
-    /**
-     * Inserts tuple. If there are any deleted tuples, we will reuse them,
-     * otherwise we will stick this tuple at the end.
-     */
     @Override
     public final boolean insert(Storable item) {
         validateLatchHeldExclusively();
-        int len = item.getStoredLength();
-        int slotNumber = findInsertionPoint();
-        if (!hasSpace(slotNumber, len)) {
-            exceptionHandler
-                    .errorThrow(this.getClass(), "insert",
-                            new PageException(new MessageInstance(m_EO0001,
-                                    item, this)));
-        }
-        /* find contiguous space */
-        Slot slot = findSpace(slotNumber, len, 0);
-        if (slot == null) {
-            defragment();
-            slot = findSpace(slotNumber, len, 0);
-        }
-
-        addSlot(slotNumber, item, slot);
-        //		if (debug > 0) {
-        //			debugout << Thread::getCurrentThread()->getName() <<
-        //				": TupleMgr.insertTuple: Inserting tuple [" <<
-        //				tno << "] of length " << offset.length <<
-        //				" at offset " << offset.offset << "\n";
-        //		}
-        return true;
+        return insertItem(findInsertionPoint(), item, false, true);
     }
 
-    /**
-     * Insert new tuple at specific position. Note that this will shift existing
-     * tuples to the right - hence this function is not suitable if an allocated
-     * tupleid is immutable (such as for table data). It is more for index pages
-     * where tupleid is immaterial.
-     */
     @Override
     public final boolean insertAt(int slotNumber, Storable item,
             boolean replaceMode) {
         validateLatchHeldExclusively();
         validateSlotNumber(slotNumber, true);
-        int len = item.getStoredLength();
-        // Calculate required space.
-        // If the tuple being inserted is beyond the last tuple, then
-        // we may need to fill the gap with deleted tuples.
-        int requiredSpace = 0;
-        if (slotNumber == numberOfSlots) {
-            requiredSpace = calculateSlotLength(len);
-        } else {
-            if (isSlotDeleted(slotNumber)) {
-                requiredSpace = len;
-            } else if (replaceMode) {
-                int currentLen = getDataLength(slotNumber);
-                requiredSpace = len - currentLen;
+        return insertItem(slotNumber, item, replaceMode, false);
+    }
+
+    private boolean insertItem(int slotNumber, Storable item, boolean replaceMode,
+            boolean automatic) {
+        int length = item.getStoredLength();
+        boolean reuse = slotNumber < numberOfSlots
+                && (replaceMode || isSlotDeleted(slotNumber));
+        Slot previous = reuse ? slotTable.get(slotNumber) : null;
+        int reclaimed = reuse ? previous.getLength() : 0;
+        int available = freeSpace + reclaimed - (reuse ? 0 : Slot.SIZE);
+        // Zero denotes a deleted slot. Compare before adding any overhead.
+        if (length <= 0 || length > available) {
+            if (automatic) {
+                exceptionHandler.errorThrow(getClass(), "insert",
+                        new PageException(new MessageInstance(m_EO0001, item, this)));
             } else {
-                requiredSpace = calculateSlotLength(len);
-            }
-        }
-        // Do we have enough space in the page?
-        if (freeSpace < requiredSpace) {
-            exceptionHandler.errorThrow(this.getClass(), "insertAt",
-                    new PageException(new MessageInstance(m_EO0002, item, this,
-                            slotNumber, requiredSpace)));
-        }
-
-        int savedFlags = 0;
-        if (replaceMode) {
-            // If we are in replaceMode,
-            // we may need to delete an existing tuple
-            if (slotNumber < numberOfSlots && !isSlotDeleted(slotNumber)) {
-                savedFlags = slotTable.get(slotNumber).getFlags();
-                delete(slotNumber);
+                exceptionHandler.errorThrow(getClass(), "insertAt",
+                        new PageException(new MessageInstance(m_EO0002, item, this,
+                                slotNumber, length)));
             }
         }
 
-        /* find contiguous space */
-        Slot slot = findSpace(slotNumber, len, savedFlags);
-        if (slot == null) {
-            defragment();
-            slot = findSpace(slotNumber, len, savedFlags);
+        int directoryEnd = (numberOfSlots + (reuse ? 0 : 1)) * Slot.SIZE;
+        int offset = highWaterMark - length;
+        byte[] target = data;
+        if (offset < directoryEnd) {
+            // In a packed page all remaining free space follows the directory.
+            target = new byte[getSpace()];
+            offset = directoryEnd + (available - length);
         }
 
-        addSlot(slotNumber, item, slot);
-        //		if (debug > 0) {
-        //			debugout << Thread::getCurrentThread()->getName() <<
-        //				": TupleMgr.insertTupleAt: Inserting tuple [" <<
-        //				tno << "] of length " << p->offsets[tno].length <<
-        //				" at offset " << p->offsets[tno].offset << "\n";
-        //		}
+        // Write into unused space before changing any live slot or counter.
+        ByteBuffer buffer = ByteBuffer.wrap(target, offset, length).slice();
+        item.store(buffer);
+        if (target != data) {
+            compactInto(target, reuse ? slotNumber : -1);
+            data = target;
+        }
+        int flags = reclaimed > 0 ? previous.getFlags() : 0;
+        Slot slot = new Slot(flags, offset, length);
+        if (reuse) {
+            slotTable.set(slotNumber, slot);
+            if (reclaimed == 0) {
+                deletedSlots--;
+            }
+        } else {
+            slotTable.add(slotNumber, slot);
+            numberOfSlots++;
+        }
+        highWaterMark = offset;
+        freeSpace = available - length;
         return true;
+    }
+
+    private void compactInto(byte[] target, int replacedSlot) {
+        int end = target.length;
+        for (int i = 0; i < numberOfSlots; i++) {
+            Slot slot = slotTable.get(i);
+            if (i == replacedSlot || slot.getLength() == 0) {
+                continue;
+            }
+            end -= slot.getLength();
+            System.arraycopy(data, slot.getOffset(), target, end, slot.getLength());
+            slotTable.set(i, new Slot(slot.getFlags(), end, slot.getLength()));
+        }
     }
 
     /**
@@ -709,7 +597,7 @@ public final class SlottedPageImpl extends SlottedPage implements Dumpable {
         validateSlotNumber(slotNumber, false);
         Slot slot = slotTable.get(slotNumber);
         ByteBuffer bb = ByteBuffer.wrap(data, slot.getOffset(), slot
-                .getLength()).asReadOnlyBuffer();
+                .getLength()).slice().asReadOnlyBuffer();
         Storable item = storableFactory.getStorable(bb);
         return item;
     }

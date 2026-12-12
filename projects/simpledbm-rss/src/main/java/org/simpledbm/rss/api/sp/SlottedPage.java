@@ -90,14 +90,17 @@ public abstract class SlottedPage extends Page {
     /**
      * Inserts a new slot at first available position. The new slot will be
      * inserted into the first available deleted slot, or if there are not any
-     * deleted slots, it will be added to the end.
+     * deleted slots, it will be added to the end. The item must have a
+     * positive stored length. The caller must hold the exclusive page latch.
      */
     public abstract boolean insert(Storable item);
 
     /**
-     * Inserts slot at specific position. If replaceMode is false, existing
-     * slots will be shifted to the right. If replaceMode is false, the new slot
-     * will replace existing slot.
+     * Inserts a positive-length item at a position from zero through the
+     * current slot count, inclusive. The last position appends. A deleted
+     * slot is reused in either mode. At a live slot, true replaces its
+     * contents and preserves its flags, while false shifts the existing
+     * slots to the right. The caller must hold the exclusive page latch.
      */
     public abstract boolean insertAt(int slotNumber, Storable item,
             boolean replaceMode);
@@ -117,8 +120,9 @@ public abstract class SlottedPage extends Page {
     public abstract void purge(int slotNumber);
 
     /**
-     * Returns slot data. The client must supply the correct type of Storable
-     * factory.
+     * Returns slot data. The client supplies a factory that reads a
+     * read-only buffer relative to the start of the record. The factory
+     * must copy any bytes it needs after the page is released.
      */
     public abstract Storable get(int slotNumber, StorableFactory storableFactory);
 

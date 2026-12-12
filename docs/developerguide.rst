@@ -2784,6 +2784,28 @@ records. A purge interface is available which completely removes the
 record specified and also shifts to the left all records to the right of
 the purged record.
 
+Page layout and free space
+--------------------------
+
+The slotted page adds 18 bytes to the 18-byte common page header.
+It stores three two-byte fields (flags, slot count and deleted count)
+followed by three four-byte fields (free space, high water mark and
+space map page number). All fields use big-endian byte order.
+
+On an 8192-byte page, 8156 bytes remain for the slot directory and
+records. Each directory entry stores a two-byte offset, two-byte flags
+and a two-byte length. Offsets start at the beginning of the directory.
+The directory grows towards larger offsets and records towards smaller
+offsets. A zero length marks a deleted slot.
+
+Free space includes holes left by deleted or replaced records. A new
+slot costs six bytes plus the record length. Reusing a deleted slot
+costs only the record length. When a record fits in total but the gap
+between the directory and the high water mark is too small, the page
+manager packs the live records together without renumbering them.
+When loading a page it checks the counts, free space and record ranges
+and rejects overlapping records with a PageException.
+
 Obtaining instances of Slotted Page
 ===================================
 
@@ -2794,9 +2816,10 @@ client modules to obtain new instances of SlottedPage without having
 to know how this is implemented. Following snippet of code
 illustrates this::
 
- SlottedPageMgr spmgr = new SlottedPageMgrImpl(objectFactory);
+ SlottedPageManager spmgr = new SlottedPageManagerImpl(platform,
+     objectRegistry, pageManager, properties);
  SlottedPage page = (SlottedPage)
-   pageFactory.getInstance(spmgr.getPageType(), new PageId());
+   pageManager.getInstance(spmgr.getPageType(), new PageId());
 
 Note that the PageFactory is able to instantiate the appropriate
 Page type using the typecode (``spmgr.getPageType()``) assigned
@@ -2829,11 +2852,16 @@ the correct page type is automatically instantiated.
 Inserting or updating records
 =============================
 
-The SlottedPage interface supports two insert modes. In the
-replace mode, the new record will replace any existing record at
-the same Slot. If replace mode is false, the new record will cause
-existing records to be shifted to the right to make space for the
-new record.
+Hold the exclusive page latch while changing records. Each record must
+have a positive stored length. The method ``insert(item)`` reuses the
+first deleted slot or appends if none is available.
+
+At a live slot, ``insertAt()`` with replace mode enabled preserves the
+slot flags and replaces the record. With replace mode disabled it shifts
+that slot and all later slots to the right. Both modes reuse a deleted
+slot in place. A serializer receives a buffer starting at position zero
+with capacity equal to the declared length. If serialization throws,
+the existing records, flags and free-space accounting remain intact.
 
 ::
 
@@ -2859,7 +2887,7 @@ Slot Numbers. Example::
  // Insert at slot 1
  page.insertAt(1, item1, true);
  // Delete slot 0
- page.delete(0)
+ page.delete(0);
  // Slot 1 still holds item1
 
 The second mode is called purge, and in this mode,
@@ -2871,7 +2899,7 @@ left to fill up the hole. Example::
  // Insert at slot 1
  page.insertAt(1, item1, true);
  // Delete slot 0
- page.purge(0)
+ page.purge(0);
  // Slot 0 now holds item1
 
 Accessing records
@@ -2879,13 +2907,14 @@ Accessing records
 
 The ``SlottedPage.getNumberOfSlots()`` method returns the number
 of slots in the page. To access a slot, you invoke ``SlottedPage.get()``;
-you must supply the correct ``Storable`` object
-type as the second parameter.
+you must supply a ``StorableFactory`` as the second parameter. It reads
+a read-only buffer covering just the record. Copy any bytes needed
+beyond the lifetime of the page latch.
 
 ::
 
  // Get the record at Slot 1 as a StringItem.
- page.get(1, new StringItem());
+ StringItem item = (StringItem) page.get(1, StringItem::new);
 
 Miscellaneous operations
 ========================
