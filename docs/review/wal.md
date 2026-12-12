@@ -1,0 +1,137 @@
+# Write-ahead log review
+
+[Review plan](REVIEW-PLAN.md) | Initial design review
+
+## Boundary
+
+The [WAL API](../../projects/simpledbm-rss/src/main/java/org/simpledbm/rss/api/wal/)
+exposes a logical stream. Its 13 `LogManager` methods cover lifecycle, append,
+read, scans, flushing, checkpoints and LSN queries. The server constructs
+`LogFactoryImpl`. Callers do not need to know a physical slot number.
+An LSN stores a logical file index and offset as two integers. Preserve this
+representation, the record format and the public contracts during the review.
+
+## Requirements for the replacement
+
+### Buffered append and group commit
+
+- Keep the normal append path in memory. Assign an LSN, copy the variable-length
+  record into WAL-owned storage and publish the complete record in order.
+  The caller may reuse its input array on return. File allocation, archive
+  work and disk waits must stay outside the append lock.
+- Wake the writer on buffer pressure, a periodic deadline or an explicit
+  flush request. Bound memory use. If the writer falls behind, wait for
+  sufficient free space without holding locks needed by the writer. The
+  current `insert` calls a full foreground flush when over the buffer limit.
+- Track the last completely published record, highest requested flush target
+  and last durable record separately. A record LSN names its start. Durability
+  through that LSN requires the entire record and all preceding records.
+- Let concurrent callers share a flush. Capture a finite batch, write and
+  force it, then advance the durable LSN and wake all satisfied waiters.
+  A request arriving during I/O must remain pending if the batch did not
+  cover it. Fail affected waiters on I/O error. Never report an unforced
+  record as durable. Test that appends can continue while a force is stalled
+  and buffer space remains.
+- `flush(lsn)` is also the buffer manager's write-ahead barrier before
+  `pageFactory.store(page)`. If relaxed commit is supported, keep it separate
+  from that barrier. The existing `log.disableFlushRequests` option can skip
+  both callers' requests when the anchor is clean. Test this explicitly.
+
+### Record boundaries
+
+Today the encoded record must fit both one log buffer and one segment's
+usable space. The writer leaves an EOF marker and advances to the next
+segment if the remaining space is insufficient.
+
+Treat the two limits independently. First allow a record to occupy multiple
+memory buffers while preserving the existing disk format and one logical LSN.
+Specify how an append larger than the whole buffer pool is rejected or
+handled without waiting for space that can never become available. Measure
+unused segment tails and actual record sizes before deciding on disk spanning.
+If spanning is needed, specify continuation framing, checksums, backward
+scans, retention of the first fragment and recovery after a partial write.
+Test exact fits, one-byte overflow, rollover and interrupted writes.
+
+### Retention, archiving and replication
+
+Local recovery must work without an archive service or remote replica.
+Retain every segment needed by recovery and active readers. The current
+archive copy is part of normal slot reuse and historical reads. Its existence
+alone does not establish a requirement for long-term archival.
+
+| Capability | Purpose | Decision before implementation |
+| --- | --- | --- |
+| Local log groups | Multiple storage copies of active WAL | Which copies must be durable, and what happens if one fails? |
+| Archive | Preserve history beyond local retention, for example to replay from a backup | Which backup or recovery point sets the retention boundary? |
+| Asynchronous replica | Maintain a second copy without delaying normal commits for remote I/O | How much lag is acceptable, and how does a replica catch up after local deletion? |
+| Synchronous replica | Require a remote acknowledgement before reporting commit success | Must the remote copy be received, forced or applied? What happens during an outage? |
+
+For the first implementation, keep the local durability
+contract and existing log groups. Defer remote replication and optional
+archive export until the recovery objectives are defined. If a future
+consumer needs old WAL, track its progress separately from local durability
+and define a bounded retention or resynchronisation policy.
+
+## Existing switch protocol
+
+In [LogManagerImpl](../../projects/simpledbm-rss/src/main/java/org/simpledbm/rss/impl/wal/LogManagerImpl.java),
+`insert` assigns LSNs and inserts an end marker when the next record will
+not fit. The flush path performs the physical switch later. It flushes the
+current groups, marks the slot full, submits an archive request and waits
+for a free slot. It persists the new mapping and rewrites the slot header.
+The archive worker copies group zero into a numbered file, flushes it,
+updates the mapping and releases a permit. Reads use the archive boundary
+to choose between a numbered archive file and a mapped slot.
+
+Preallocation keeps file creation off the normal switch path. The fixed pool
+also makes flush progress depend on the archive worker when the pool fills.
+
+## Risks to reproduce
+
+These are source inspection findings. No fault-injection tests have run yet.
+
+| ID | Priority | Evidence and proposed test |
+| --- | --- | --- |
+| WAL-001 | High | `logSwitch` calls `updateLogAnchors` before `resetLogFiles`. Stop between the two. Check whether `openLogFile` rejects the old header and prevents restart. Repeat between header writes in mirrored groups. |
+| WAL-002 | High | `setupBackgroundThreads` deducts permits for persisted FULL slots but does not resubmit their archive jobs. Restart with two slots, one FULL and one CURRENT. Force another switch under a deadline and verify every retained LSN remains readable. A later archive must never advance the archive boundary over a missing file. |
+| WAL-003 | High | `handleFlushRequest_` advances the durable LSN after writes. The ordinary write path does not explicitly flush the active containers. Use a storage double that distinguishes written and forced bytes, with buffered writes and explicit forcing configured. After a successful flush, simulate losing all unforced writes. Check control files too. |
+| WAL-004 | High | `scanToEof` treats every exception from `read` as end of log and writes the resulting anchor. Inject a read failure in a known durable record. Distinguish that error from an incomplete final append and verify that recovery does not silently shorten the log. |
+| WAL-005 | High | With `log.disableFlushRequests=true` and a clean anchor, dirty-page eviction can bypass the requested WAL force. Use a storage double to check whether a data page can reach persistent storage before its log record. |
+
+## Candidate design
+
+Keep one stable segment name per logical file index per group. Prepare the
+next segment in the background, with a small configurable reserve. A prepared
+segment is empty and must never be mistaken for a valid continuation after
+restart. Define how the header, end marker, directory entry and control state
+become durable before relying on the successor. Test every intermediate state.
+
+Seal completed segments in place. Readers can locate them by LSN throughout
+their lifetime. Keep optional copies to separate archive storage independent
+of the normal switch. Retire a segment only after a durable checkpoint and
+recovery low-water mark allow it, active readers have released it and any
+required archive copy is safe. Specify the disk budget, reserve exhaustion,
+allocation failure and shutdown behaviour. A slow archive can still exert
+backpressure when retention or capacity requires it.
+
+Preserve existing storage groups. Decide how old control files and partially
+filled circular logs are opened before changing the layout. A stable LSN
+encoding alone does not make the two layouts interchangeable.
+
+## Evaluation and portability
+
+Use the same replayable append, flush, scan and crash scenarios for both
+implementations. Start with tiny segments and a deliberately stalled archive
+worker. Check forward and backward scans, durable prefixes and repeated
+restart. Identify expected outcomes independently of the current code.
+
+Benchmark the existing and candidate implementations with identical storage
+and durability settings before replacing the current one. Measure commit
+latency at rollover (including p99 and worst case), throughput, bytes written,
+space retained and restart time. Compare on-demand allocation with background
+preparation to determine whether the reserve pays for itself.
+
+For the future native port, specify who owns buffers and file handles, how a
+reader pins a segment, and how shutdown cancels or drains outstanding I/O.
+Record byte order, checksum coverage and persistence ordering independently
+of JVM or filesystem-specific behaviour.
