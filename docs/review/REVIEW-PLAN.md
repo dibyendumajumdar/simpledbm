@@ -24,7 +24,7 @@ then link it in the table and update its status as work progresses.
 | 5 | `sp` | Slotted pages. Slot reuse, compaction and free space accounting | [sp.md](sp.md) | First pass complete, follow-ups recorded |
 | 6 | `locking` | Lock compatibility, conversions, timeouts and deadlock detection | [locking.md](locking.md) | First pass complete, follow-ups recorded |
 | 7 | `bm` | Buffer pinning, eviction, dirty pages and write-ahead ordering | [bm.md](bm.md) | First pass complete, follow-ups recorded |
-| 8 | `tx` | Transaction and module registries, logging, rollback, checkpoints and recovery | `tx.md` | Pending |
+| 8 | `tx` | Transaction and module registries, logging, rollback, checkpoints and recovery | [tx.md](tx.md) | First pass complete, follow-ups recorded |
 | 9 | `fsm` | Free space maps, allocation, deallocation and recovery | `fsm.md` | Pending |
 | 10 | `loc` | Shared location API and factory contracts | `loc.md` | Pending |
 | 11 | `im` | Index API and B-tree implementation. Search, splits, merges, scans and recovery | `im.md` | Pending |

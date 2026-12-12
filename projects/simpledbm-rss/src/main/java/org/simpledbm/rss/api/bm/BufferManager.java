@@ -134,6 +134,9 @@ public interface BufferManager {
      * Returns information about dirty pages in the Buffer Pool. This method is
      * called by the Transaction Manager during checkpoints. A valid page is
      * included as soon as it is marked dirty, even if it is still fixed.
+     * Include potentially dirty pages while fixed for update or exclusive
+     * access with a sampled recovery LSN. The caller may have logged a
+     * change before the checkpoint and may mark the page dirty afterwards.
      * <p>
      * For each dirty page, the Buffer Manager must return the
      * {@link DirtyPageInfo#getPageId() pageId} and

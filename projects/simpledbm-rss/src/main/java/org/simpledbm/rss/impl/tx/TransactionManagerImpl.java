@@ -828,13 +828,11 @@ public final class TransactionManagerImpl implements TransactionManager {
      * We do not acquire any latches because trxmgr is exclusively latched
      * during recovery anyway.
      */
-    private LogReader readCheckpoint() {
-        Lsn scanLsn = logmgr.getCheckpointLsn();
+    private void readCheckpoint(LogReader reader, Lsn scanLsn) {
         if (log.isDebugEnabled()) {
             log.debug(this.getClass(), "readCheckpoint",
                     "SIMPLEDBM-DEBUG: Reading checkpoint record at " + scanLsn);
         }
-        LogReader reader = logmgr.getForwardScanningReader(scanLsn);
         LogRecord logrec = reader.getNext();
         if (logrec == null) {
             exceptionHandler.errorThrow(this.getClass(),
@@ -856,8 +854,6 @@ public final class TransactionManagerImpl implements TransactionManager {
         trxTable = checkpointBody.trxTable;
         dirtyPages = checkpointBody.newDirtyPages;
         trid.set(checkpointBody.getTrxId().longValue());
-
-        return reader;
     }
 
     /**
@@ -954,8 +950,8 @@ public final class TransactionManagerImpl implements TransactionManager {
         }
         if (getActiveContainers() != null) {
             for (int i = 0; i < getActiveContainers().length; i++) {
-                if (getActiveContainers()[i].containerId == containerDelete
-                        .getContainerId()) {
+                ActiveContainerInfo entry = getActiveContainers()[i];
+                if (entry != null && entry.containerId == containerDelete.getContainerId()) {
                     getActiveContainers()[i] = null;
                 }
             }
@@ -1052,7 +1048,6 @@ public final class TransactionManagerImpl implements TransactionManager {
                                     + action);
                 }
                 iter.remove();
-                break;
             }
         }
     }
@@ -1096,8 +1091,8 @@ public final class TransactionManagerImpl implements TransactionManager {
      * transaction table is modified to track the state changes of transactions
      * and also to note the LSN of the most recent log record that would need to
      * be undone if it were determined ultimately that the transaction had to be
-     * rolled back. The RedoLSN is the minimum of recovery_lsn from the dirty
-     * pages table at the end of the analysis pass.
+     * rolled back. Redo must cover both dirty pages and non-page work
+     * since the checkpoint, including transaction ends with pending actions.
      * <p>
      * Latching issues:<br>
      * None because trxmgr is already latched.
@@ -1109,8 +1104,18 @@ public final class TransactionManagerImpl implements TransactionManager {
                     "SIMPLEDBM-DEBUG: Starting restart analysis");
         }
 
-        /* Open logscan at Begin checkpint record */
-        LogReader reader = readCheckpoint();
+        Lsn scanLsn = logmgr.getCheckpointLsn();
+        LogReader reader = logmgr.getForwardScanningReader(scanLsn);
+        try {
+            readCheckpoint(reader, scanLsn);
+            analyzeRecords(reader);
+        } finally {
+            reader.close();
+        }
+    }
+
+    private void analyzeRecords(LogReader reader) {
+        Lsn nonPageLsn = new Lsn();
         /* durableLsn marks the end of log */
         Lsn durableLsn = logmgr.getDurableLsn();
 
@@ -1119,6 +1124,14 @@ public final class TransactionManagerImpl implements TransactionManager {
 
             TransactionImpl trx = null;
             Loggable loggable = loggableFactory.getInstance(logrec);
+            // A logged action acknowledges completed work. Pending actions
+            // instead need the scan to visit the committing TrxEnd.
+            if (nonPageLsn.isNull()
+                    && ((loggable instanceof NonTransactionRelatedOperation
+                            && !(loggable instanceof PostCommitAction))
+                        || (loggable instanceof TrxEnd && !restartPendingActions.isEmpty()))) {
+                nonPageLsn = logrec.getLsn();
+            }
 
             /*
              * There are following type of log records:
@@ -1238,6 +1251,9 @@ public final class TransactionManagerImpl implements TransactionManager {
         }
         deleteUnpreparedNullTransactions();
         redoLsn = getMinimumRecoveryLsn(dirtyPages);
+        if (!nonPageLsn.isNull() && (redoLsn.isNull() || nonPageLsn.compareTo(redoLsn) < 0)) {
+            redoLsn = nonPageLsn;
+        }
         if (log.isDebugEnabled()) {
             log.debug(this.getClass(), "restartAnalysis",
                     "SIMPLEDBM-DEBUG: Redo processing will start from log record "
@@ -1267,7 +1283,8 @@ public final class TransactionManagerImpl implements TransactionManager {
 
     /**
      * Mohan: The second pass of the log that is made during restart recovery is
-     * the redo pass. No logs are written in this pass. The redo pass starts
+     * the redo pass. SimpleDBM also logs completion of pending post-commit
+     * actions during this pass. The redo pass starts
      * scanning the log records from the trxmgr->redo_lsn point. When a redoable
      * log record is encountered, a check is made to see if the referenced page
      * appears in the dirty_pages table. If it does and if the log record's LSN
@@ -1297,6 +1314,14 @@ public final class TransactionManagerImpl implements TransactionManager {
         }
 
         LogReader reader = logmgr.getForwardScanningReader(redoLsn);
+        try {
+            redoRecords(reader);
+        } finally {
+            reader.close();
+        }
+    }
+
+    private void redoRecords(LogReader reader) {
         Lsn durableLsn = logmgr.getDurableLsn();
         LogRecord logrec = reader.getNext();
 
@@ -1405,7 +1430,7 @@ public final class TransactionManagerImpl implements TransactionManager {
             }
 
             else if (loggable instanceof NonTransactionRelatedOperation
-                    || loggable instanceof PostCommitAction) {
+                    && !(loggable instanceof PostCommitAction)) {
 
                 /*
                  * This is not specified in ARIES but we need a way of redoing
@@ -2113,19 +2138,10 @@ public final class TransactionManagerImpl implements TransactionManager {
             }
         }
 
+        /** Count current grants. Savepoint history can contain the same key
+         * several times after manual release and reacquisition. */
         public synchronized final int countLocks() {
-            int count = 0;
-            for (int i = locks.size() - 1; i >= 0; i--) {
-                Lockable lockable = locks.get(i);
-                if (lockable == null) {
-                    continue;
-                }
-                LockMode mode = hasLock(lockable);
-                if (mode != LockMode.NONE) {
-                    count++;
-                }
-            }
-            return count;
+            return trxmgr.lockmgr.getLocks(this, null).length;
         }
 
         /**

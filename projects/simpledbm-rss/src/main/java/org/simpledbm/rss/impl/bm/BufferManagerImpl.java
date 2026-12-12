@@ -1427,7 +1427,10 @@ public final class BufferManagerImpl implements BufferManager {
         }
 
         final DirtyPageInfo getDirtyPageInfo() {
-            if (isDirty() && isValid()) {
+            // A checkpoint may run after logInsert but before setDirty.
+            // Keep the pre-update log position while the page is pinned,
+            // without changing the writer's dirty flag or statistics.
+            if (isValid() && (isDirty() || (isInUse() && !getRecoveryLsn().isNull()))) {
                 // Unlogged pages may have a null LSN.
                 DirtyPageInfo dp = new DirtyPageInfo(getPageId(),
                         getRecoveryLsn(), getRecoveryLsn());

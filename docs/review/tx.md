@@ -1,0 +1,112 @@
+# Transaction manager review (`tx`)
+
+[RSS review plan](REVIEW-PLAN.md) | First pass, 12 December 2026
+
+## Recovery contract
+
+Mohan et al., [ARIES](../references/Aries.pdf), printed pages 122–127,
+describe a fuzzy checkpoint followed by restart analysis, redo and undo.
+Analysis reconstructs possible dirty pages and transaction state. Redo
+repeats history, including changes of transactions that will be undone.
+Undo follows outstanding undo chains and logs compensation so another
+restart can recover the result.
+
+In [TransactionManagerImpl](../../projects/simpledbm-rss/src/main/java/org/simpledbm/rss/impl/tx/TransactionManagerImpl.java)
+the checkpoint latch excludes log insertion during the checkpoint.
+It does not cover the caller's subsequent update. SimpleDBM also logs
+container operations and embeds deferred actions in prepare records.
+The module registry resolves the module ID for replay. Each module must
+register its record factories and handlers before restart.
+
+## TX-001 Checkpoint before setDirty
+
+**High, fixed.** The page file contained an uncommitted change to byte 1.
+A different transaction logged a change to byte 0, then a checkpoint
+ran before it applied the change and called `setDirty`. The transaction
+committed and the cache was discarded. Restart returned 0 for byte 0
+instead of 17. The record preceded the checkpoint and the page was
+missing from the dirty page table.
+
+The [buffer manager](../../projects/simpledbm-rss/src/main/java/org/simpledbm/rss/impl/bm/BufferManagerImpl.java)
+now includes valid pinned pages with a sampled recovery LSN in checkpoint
+snapshots. This uses the log position sampled on update or exclusive fix.
+A clean page can increase checkpoint size and redo work but remains clean
+for eviction and writeback. Fix every affected page before logging.
+See the [developer guide](../developerguide.rst), `Transaction.logInsert`
+and `BufferManager.getDirtyPages`.
+
+`testRestartBeforeSetDirty` and `testRestartPinnedPage` place the checkpoint
+on either side of `setDirty`, before unfix. Both require bytes (17, 0) on
+two consecutive restarts without intervening page writeback. The second
+case already passed with [BM-004](bm.md).
+
+## TX-002 Non-page redo
+
+**High, fixed.** In `testRestartOpenBeforePageUpdate` the second container
+was missing after restart. The first dirty page LSN was later than its
+open record. With no dirty pages, redo could skip even a durable transaction
+end with outstanding actions. Analysis now takes the earlier start needed
+by page and non-page work. Page LSN checks still apply. Both recovery
+scans close their readers on success and failure. See the
+[developer guide](../developerguide.rst) and `ContainerOpenOperation`.
+
+## TX-003 Multiple drops and action completion
+
+**High, fixed.** `testRestartPostCommitActions` interrupts the third
+action after two logged completions. The second deletion encountered a
+null slot left by the first. Retesting the original transaction manager
+with just the null check yielded no actions instead of action 3 (TX-002).
+Analysis now skips cleared slots and removes completed actions by
+transaction and action ID. Redo visits the end record and runs only
+pending actions. A completion record is never dispatched as a fresh
+operation. The next restart runs none. This follows the existing
+[`PostCommitAction` contract](../../projects/simpledbm-rss/src/main/java/org/simpledbm/rss/api/tx/PostCommitAction.java).
+Also removed an early exit that discarded only the first action on
+abort. That branch was checked by inspection.
+
+## TX-004 Lock counts
+
+**Medium, fixed.** Releasing and reacquiring one manual lock produced
+a count of two. The diagnostic `countLocks` now queries current grants
+instead of counting savepoint history entries. This scans the lock table
+and allocates a snapshot only when requested. Acquisition and release
+are unchanged. `testTrxLocking` checks the count and rollback, and now
+waits for an incompatible UPDATE request before downgrading. A bounded
+future propagates worker failures. No sleeps determine ordering.
+
+## Verification
+
+The original five tests passed. All nine [transaction tests](../../projects/simpledbm-rss/src/test/java/org/simpledbm/rss/impl/tx/TestTransactionManager2.java)
+passed five consecutive JUnit runs with `-ea -XX:ActiveProcessorCount=2`
+on JDK 25. The restart fixture uses a real file-backed WAL and fresh
+managers. It disables scheduled checkpoints and omits the background
+page writer. WAL shutdown flushes the log. These tests simulate loss of
+the buffer pool and do not exercise torn writes or power loss.
+
+The isolated Maven run passed 182 RSS and nine common tests. Windows
+denied symbolic link creation, so the storage test skipped that check
+internally.
+
+```powershell
+mvn -B -o -f build/pom.xml -pl :simpledbm-rss -am test
+```
+
+## Follow-ups and portability
+
+- Keep the prepare and end flushes pending a test of failure between
+  them. Restart excludes prepared transactions from undo and clears the
+  transaction table after recovery. Decide how a durable prepare without
+  end should resolve for local transactions before changing the protocol.
+  See [WAL-005 and WAL-006](wal.md#risks-to-reproduce) for physical
+  durability and checkpoint publication tests.
+- In `fsm`, interrupt an actual file drop between deletion and durable
+  acknowledgment. Reopening a missing checkpoint container before the
+  pending action runs needs specific testing. Also test container ID reuse.
+- A B-tree split fixes the new sibling before logging and marks both
+  siblings with the split LSN. Exercise a checkpoint between the two
+  calls to `setDirty` during the index review.
+- Keep public signatures and persistent formats unchanged. For C or
+  Laser-D, retain action data independently of the reader's record buffer
+  until completion or cancellation. Keep lock keys alive while referenced
+  by savepoint history. Release each scan on all exits. Checkpoint entries
+  copy page IDs and LSNs and must outlive buffer reuse.

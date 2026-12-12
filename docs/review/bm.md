@@ -56,10 +56,11 @@ mvn -B -o -f build/pom.xml -pl :simpledbm-rss -am test
 
 ## Follow-ups and portability
 
-- During `tx`, check the interval from log insertion to `setDirty` against
-  checkpoint synchronization, including operations affecting several pages.
-  Exercise crash recovery with a modified page still pinned at checkpoint.
-  See [WAL-005 and WAL-006](wal.md#risks-to-reproduce).
+- [TX-001](tx.md#tx-001-checkpoint-before-setdirty) reproduced and fixed
+  a missed update between log insertion and `setDirty`. Checkpoints now
+  include pinned pages with a sampled LSN. Restart tests cover both sides
+  of `setDirty`. Multi-page B-tree tests and [WAL-005 and WAL-006](wal.md#risks-to-reproduce)
+  remain open.
 - During `fsm`, verify that drop excludes new loads and waits for previous
   users. Invalidation scans the LRU. A pending load exists only in the hash
   table until its page is available. Test container ID reuse under this rule.

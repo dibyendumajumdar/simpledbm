@@ -61,7 +61,9 @@ public interface Transaction {
      * to the transaction's list of log records.
      * <p>
      * Transaction related log records must always be associated with specific
-     * disk pages.
+     * disk pages. For a page update, fix all affected pages for writing
+     * before logging and keep them fixed until each is marked dirty with
+     * the returned LSN. A checkpoint can occur between these steps.
      */
     public Lsn logInsert(Page page, Loggable logrec);
 

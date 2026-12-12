@@ -1835,11 +1835,18 @@ modification to proceed as follows:
 3. Modify the page contents.
 
 4. Call ``bab.setDirty(lsn)`` with the LSN of the update. This sets the
-   page LSN and immediately includes the page in checkpoint scans.
+   page LSN and makes the page eligible for writeback after unfix.
 
 5. Unfix the page.
 
 Failure to follow this protocol may lead to unrecoverable changes.
+
+For an update spanning multiple pages, fix all affected pages before
+logging the change. A checkpoint can run after the log append and
+before any call to ``setDirty``. The checkpoint therefore includes
+valid pinned pages with a sampled recovery LSN, even if they still
+appear clean. This can increase the number of pages considered during
+recovery. It does not cause a clean page to be written.
 
 Changing lock modes
 -------------------
@@ -2067,6 +2074,18 @@ to ARIES as possible, with a few differences.
 
 * The transaction manager supports non-page specific log records for operations
   such as opening/deleting containers.
+
+Restart analysis considers both the earliest page recovery LSN and
+non-page work since the checkpoint when choosing where redo starts.
+A container open can precede the first page update. A transaction
+can also commit with pending actions when the dirty page list is empty.
+
+The prepare record lists the transaction's post-commit actions.
+Each separately logged action confirms completion, identified by
+transaction ID and action ID. At the transaction end record, redo
+performs only the remaining actions and logs their completion. An
+action must tolerate repetition if a failure occurs after the operation
+but before its completion record becomes durable.
 
 Transactions and Locks
 ======================

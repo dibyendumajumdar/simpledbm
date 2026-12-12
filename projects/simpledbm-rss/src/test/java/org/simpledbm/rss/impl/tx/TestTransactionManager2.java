@@ -32,7 +32,13 @@
 package org.simpledbm.rss.impl.tx;
 
 import java.nio.ByteBuffer;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Properties;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 
 import junit.framework.Test;
 import junit.framework.TestSuite;
@@ -63,6 +69,9 @@ import org.simpledbm.rss.api.tx.BaseLockable;
 import org.simpledbm.rss.api.tx.BaseLoggable;
 import org.simpledbm.rss.api.tx.BaseTransactionalModule;
 import org.simpledbm.rss.api.tx.Compensation;
+import org.simpledbm.rss.api.tx.ContainerDeleteOperation;
+import org.simpledbm.rss.api.tx.ContainerOpenOperation;
+import org.simpledbm.rss.api.tx.PostCommitAction;
 import org.simpledbm.rss.api.tx.Loggable;
 import org.simpledbm.rss.api.tx.LoggableFactory;
 import org.simpledbm.rss.api.tx.NonTransactionRelatedOperation;
@@ -79,6 +88,7 @@ import org.simpledbm.rss.api.wal.Lsn;
 import org.simpledbm.rss.impl.bm.BufferManagerImpl;
 import org.simpledbm.rss.impl.latch.LatchFactoryImpl;
 import org.simpledbm.rss.impl.locking.LockManagerFactoryImpl;
+import org.simpledbm.rss.impl.locking.LockManagerImpl;
 import org.simpledbm.rss.impl.pm.PageManagerImpl;
 import org.simpledbm.rss.impl.st.FileStorageContainerFactory;
 import org.simpledbm.rss.impl.st.StorageManagerImpl;
@@ -459,8 +469,6 @@ public class TestTransactionManager2 extends BaseTestCase {
         }
     }
 
-    boolean testfailed = false;
-
     public void testTrxLocking() throws Exception {
 
         Properties properties = new Properties();
@@ -509,50 +517,43 @@ public class TestTransactionManager2 extends BaseTestCase {
         sc = storageFactory.open("bit.dat");
         storageManager.register(1, sc);
 
-        Thread t1 = new Thread(new Runnable() {
-            public void run() {
-                Transaction trx = trxmgr.begin(IsolationMode.SERIALIZABLE);
-                try {
-                    ObjectLock ol = new ObjectLock(1, 15);
-                    trx.acquireLock(ol, LockMode.SHARED,
-                            LockDuration.MANUAL_DURATION);
-                    System.err.println("T2: Acquired lock");
-                    assertTrue(trx.hasLock(ol) == LockMode.SHARED);
-                    assertTrue(trx.releaseLock(ol));
-                    System.err.println("T2: Lock released");
-                    trx.commit();
-                } catch (Exception e) {
-                    e.printStackTrace();
-                    testfailed = true;
-                }
+        CountDownLatch waiting = new CountDownLatch(1);
+        ((LockManagerImpl) lockmgr).addLockEventListener(
+                (owner, resource, mode) -> waiting.countDown());
+        FutureTask<Void> waiter = new FutureTask<>(() -> {
+            Transaction other = trxmgr.begin(IsolationMode.SERIALIZABLE);
+            try {
+                ObjectLock key = new ObjectLock(1, 15);
+                other.acquireLock(key, LockMode.UPDATE, LockDuration.MANUAL_DURATION);
+                assertEquals(LockMode.UPDATE, other.hasLock(key));
+                assertTrue(other.releaseLock(key));
+                return null;
+            } finally {
+                other.commit();
             }
         });
-
-        /* Now we are ready to start */
         try {
             trxmgr.start();
             Transaction trx = trxmgr.begin(IsolationMode.SERIALIZABLE);
             try {
-                testfailed = false;
                 ObjectLock ol = new ObjectLock(1, 15);
-                trx.acquireLock(ol, LockMode.SHARED,
-                        LockDuration.MANUAL_DURATION);
-                assertTrue(trx.hasLock(ol) == LockMode.SHARED);
-                System.err.println("T1: Upgrading lock");
-                trx.acquireLock(ol, LockMode.UPDATE,
-                        LockDuration.MANUAL_DURATION);
-                assertTrue(trx.hasLock(ol) == LockMode.UPDATE);
-                t1.start();
-                Thread.sleep(1000);
-                System.err.println("T1: Downgrading lock");
+                trx.acquireLock(ol, LockMode.SHARED, LockDuration.MANUAL_DURATION);
+                assertEquals(LockMode.SHARED, trx.hasLock(ol));
+                trx.acquireLock(ol, LockMode.UPDATE, LockDuration.MANUAL_DURATION);
+                assertEquals(LockMode.UPDATE, trx.hasLock(ol));
+                // Two UPDATE locks conflict. Downgrading to SHARED admits the waiter.
+                new Thread(waiter, "tx-lock-waiter").start();
+                assertTrue(waiting.await(5, TimeUnit.SECONDS));
                 trx.downgradeLock(ol, LockMode.SHARED);
-                assertTrue(trx.hasLock(ol) == LockMode.SHARED);
-                Thread.sleep(1000);
+                assertEquals(LockMode.SHARED, trx.hasLock(ol));
+                waiter.get(5, TimeUnit.SECONDS);
                 assertFalse(trx.releaseLock(ol));
                 assertTrue(trx.releaseLock(new ObjectLock(1, 15)));
-                t1.join(1000);
-                assertTrue(!t1.isAlive());
-                assertFalse(testfailed);
+                Savepoint before = trx.createSavepoint(false);
+                trx.acquireLock(ol, LockMode.SHARED, LockDuration.MANUAL_DURATION);
+                assertEquals(1, ((TransactionManagerImpl.TransactionImpl) trx).countLocks());
+                trx.rollback(before);
+                assertEquals(LockMode.NONE, trx.hasLock(ol));
             } finally {
                 trx.commit();
             }
@@ -725,7 +726,7 @@ public class TestTransactionManager2 extends BaseTestCase {
     }
 
     public static class BitMgrLogOpenContainer extends BitMgrContainerOperation
-            implements NonTransactionRelatedOperation {
+            implements NonTransactionRelatedOperation, ContainerOpenOperation {
 
         public BitMgrLogOpenContainer(int moduleId, int typeCode) {
             super(moduleId, typeCode);
@@ -1191,6 +1192,222 @@ public class TestTransactionManager2 extends BaseTestCase {
 
     }
 
+    // Use a real WAL and fresh managers on every restart. No background
+    // buffer writer runs, so only explicit writes reach the page files.
+    private final class RestartStore implements AutoCloseable {
+        final StorageContainerFactory files;
+        final StorageManager storage;
+        final LogManager wal;
+        final BufferManager buffers;
+        final TransactionManagerImpl manager;
+        final OneBitMgr bits;
+        final List<Integer> actions = new ArrayList<>();
+        int interruptAt;
+
+        RestartStore(Properties p, boolean create) {
+            files = new FileStorageContainerFactory(platform, p);
+            LogFactoryImpl logs = new LogFactoryImpl(platform, files, p);
+            if (create) {
+                logs.createLog();
+            }
+            storage = new StorageManagerImpl(platform, p);
+            ObjectRegistry objects = new ObjectRegistryImpl(platform, p);
+            LatchFactory latches = new LatchFactoryImpl(platform, p);
+            PageManager pages = new PageManagerImpl(platform, objects, storage, latches, p);
+            setupObjectFactory(objects, pages);
+            objects.registerObjectFactory(TestAction.TYPE, new ObjectFactory() {
+                public Class<?> getType() { return TestAction.class; }
+                public Object newInstance(ByteBuffer bb) { return new TestAction(bb); }
+            });
+            wal = logs.getLog();
+            buffers = new BufferManagerImpl(platform, wal, pages, 3, 11);
+            LoggableFactory records = new LoggableFactoryImpl(platform, objects, p);
+            TransactionalModuleRegistry modules = new TransactionalModuleRegistryImpl(platform, p);
+            LockManager locks = new LockManagerFactoryImpl(platform, p).create(latches, p);
+            manager = new TransactionManagerImpl(platform, wal, files, storage,
+                    buffers, locks, records, latches, objects, modules, p);
+            bits = new OneBitMgr(files, storage, pages, buffers, records, manager, objects) {
+                @Override
+                public void redo(Loggable record) {
+                    if (record instanceof TestAction action) {
+                        if (action.getActionId() == interruptAt) {
+                            throw new InterruptedAction();
+                        }
+                        actions.add(action.getContainerId());
+                        storage.remove(action.getContainerId());
+                    } else {
+                        super.redo(record);
+                    }
+                }
+            };
+            modules.registerModule(OneBitMgr.moduleId, bits);
+            wal.start();
+            try {
+                manager.setCheckpointInterval(Integer.MAX_VALUE);
+                manager.start();
+                manager.checkpointWriter.cancel(false);
+                if (create) {
+                    storage.register(1, files.create("bits"));
+                    pages.store(pages.getInstance(TYPE_BITMGRPAGE, bits.pageId));
+                    manager.checkpoint();
+                }
+            } catch (RuntimeException | Error e) {
+                close();
+                throw e;
+            }
+        }
+
+        Transaction begin() {
+            return manager.begin(IsolationMode.SERIALIZABLE);
+        }
+
+        public void close() {
+            // Keep the durable log, discard the cache without a final checkpoint.
+            try {
+                wal.shutdown();
+            } finally {
+                storage.shutdown();
+            }
+        }
+    }
+
+    private static final class InterruptedAction extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+    }
+
+    private static final class TestAction extends BitMgrContainerOperation
+            implements PostCommitAction, ContainerDeleteOperation {
+        static final short TYPE = 25006;
+        private int id;
+
+        TestAction(int container) {
+            super(OneBitMgr.moduleId, TYPE);
+            setContainerId(container);
+        }
+
+        TestAction(ByteBuffer bb) {
+            super(bb);
+            id = bb.getInt();
+        }
+
+        public int getActionId() { return id; }
+        public void setActionId(int id) { this.id = id; }
+        public int getStoredLength() { return super.getStoredLength() + Integer.BYTES; }
+        public void store(ByteBuffer bb) {
+            super.store(bb);
+            bb.putInt(id);
+        }
+    }
+
+    private Properties restartProperties() throws Exception {
+        Properties p = new Properties();
+        p.setProperty("storage.basePath", Files.createTempDirectory("rss-tx-").toString());
+        return p;
+    }
+
+    public void testRestartPinnedPage() throws Exception {
+        checkPinnedPageRestart(false);
+    }
+
+    public void testRestartBeforeSetDirty() throws Exception {
+        checkPinnedPageRestart(true);
+    }
+
+    private void checkPinnedPageRestart(boolean checkpointBeforeUpdate) throws Exception {
+        Properties p = restartProperties();
+        try {
+            try (RestartStore db = new RestartStore(p, true)) {
+                Transaction loser = db.begin();
+                db.bits.changeBit(loser, 1, 42);
+                db.buffers.writeBuffers();
+                Transaction winner = db.begin();
+                BufferAccessBlock pin = db.buffers.fixExclusive(db.bits.pageId, false,
+                        TYPE_BITMGRPAGE, 0);
+                try {
+                    BitMgrLogRedoUndo update = new BitMgrLogRedoUndo(
+                            OneBitMgr.moduleId, TYPE_BITMGRLOGREDOUNDO);
+                    update.index = 0;
+                    update.newValue = 17;
+                    Lsn lsn = winner.logInsert(pin.getPage(), update);
+                    if (checkpointBeforeUpdate) {
+                        db.manager.checkpoint();
+                    }
+                    db.bits.redo(pin.getPage(), update);
+                    pin.setDirty(lsn);
+                    if (!checkpointBeforeUpdate) {
+                        db.manager.checkpoint();
+                    }
+                } finally {
+                    pin.unfix();
+                }
+                winner.commit();
+            }
+            for (int restart = 1; restart <= 2; restart++) {
+                try (RestartStore db = new RestartStore(p, false)) {
+                    Transaction reader = db.begin();
+                    assertEquals("winner on restart " + restart, 17, db.bits.getBit(reader, 0));
+                    assertEquals("loser on restart " + restart, 0, db.bits.getBit(reader, 1));
+                    reader.commit();
+                }
+            }
+        } finally {
+            new FileStorageContainerFactory(platform, p).drop();
+        }
+    }
+
+    public void testRestartPostCommitActions() throws Exception {
+        Properties p = restartProperties();
+        try {
+            try (RestartStore db = new RestartStore(p, true)) {
+                db.storage.register(2, db.files.create("second"));
+                db.manager.checkpoint();
+                Transaction trx = db.begin();
+                trx.schedulePostCommitAction(new TestAction(1));
+                trx.schedulePostCommitAction(new TestAction(2));
+                trx.schedulePostCommitAction(new TestAction(3));
+                db.interruptAt = 3;
+                try {
+                    trx.commit();
+                    fail("Expected interruption after durable transaction end");
+                } catch (InterruptedAction expected) {
+                    assertEquals(List.of(1, 2), db.actions);
+                }
+            }
+            try (RestartStore db = new RestartStore(p, false)) {
+                assertEquals(List.of(3), db.actions);
+                assertNull(db.storage.getInstance(1));
+                assertNull(db.storage.getInstance(2));
+            }
+            try (RestartStore db = new RestartStore(p, false)) {
+                assertTrue(db.actions.isEmpty());
+            }
+        } finally {
+            new FileStorageContainerFactory(platform, p).drop();
+        }
+    }
+
+    public void testRestartOpenBeforePageUpdate() throws Exception {
+        Properties p = restartProperties();
+        try {
+            try (RestartStore db = new RestartStore(p, true)) {
+                db.storage.register(2, db.files.create("second"));
+                BitMgrLogOpenContainer open = new BitMgrLogOpenContainer(
+                        OneBitMgr.moduleId, TYPE_BITMGRLOGOPENCONTAINER);
+                open.setContainerId(2);
+                open.setName("second");
+                db.manager.logNonTransactionRelatedOperation(open);
+                Transaction trx = db.begin();
+                db.bits.changeBit(trx, 0, 23);
+                trx.commit();
+            }
+            try (RestartStore db = new RestartStore(p, false)) {
+                assertNotNull(db.storage.getInstance(2));
+            }
+        } finally {
+            new FileStorageContainerFactory(platform, p).drop();
+        }
+    }
+
     public static Test suite() {
         TestSuite suite = new TestSuite();
         suite.addTest(new TestTransactionManager2("testTrxMgrStart"));
@@ -1198,6 +1415,10 @@ public class TestTransactionManager2 extends BaseTestCase {
         suite.addTest(new TestTransactionManager2("testBitMgrSingleThread"));
         suite.addTest(new TestTransactionManager2("testBitMgrSingleThreadRestart"));
         suite.addTest(new TestTransactionManager2("testTrxLocking"));
+        suite.addTest(new TestTransactionManager2("testRestartPinnedPage"));
+        suite.addTest(new TestTransactionManager2("testRestartPostCommitActions"));
+        suite.addTest(new TestTransactionManager2("testRestartOpenBeforePageUpdate"));
+        suite.addTest(new TestTransactionManager2("testRestartBeforeSetDirty"));
         return suite;
     }
 
