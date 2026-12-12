@@ -1,6 +1,6 @@
 # Write-ahead log review
 
-[Review plan](REVIEW-PLAN.md) | Initial design review
+[Review plan](REVIEW-PLAN.md) | Consumer review complete, redesign after `tuple`
 
 ## Boundary
 
@@ -10,6 +10,34 @@ read, scans, flushing, checkpoints and LSN queries. The server constructs
 `LogFactoryImpl`. Callers do not need to know a physical slot number.
 An LSN stores a logical file index and offset as two integers. Preserve this
 representation, the record format and the public contracts during the review.
+
+## What callers rely on
+
+These observations guide the remaining package reviews. The transaction
+protocol and the physical layout are separate decisions.
+
+| Caller | Current behaviour | Check during package review |
+| --- | --- | --- |
+| `Server` | Starts the log before buffers and transactions, shuts them down in reverse order and exposes `getLogManager()`. | Keep WAL available through final page writes. Drain background work before closing storage. |
+| `pm`, `sp` | `Page` stores an eight-byte LSN in the page header. Slotted pages inherit it. | Round-trip the LSN through page I/O and compare by value after reopening. |
+| `BufferManagerImpl` | An update or exclusive fix can capture `getMaxLsn()` before the page changes. A page write calls `flush(pageLsn)` first. | Return a complete published record for the recovery starting point. A failed force must prevent the page write. |
+| `TransactionManagerImpl` | `doLogInsert` serialises a record and assigns the returned LSN. `BaseLoggable` stores previous-transaction and undo-next LSNs separately from the WAL's physical predecessor. | Interleave two transactions across rollover and follow both undo chains, including compensation records. |
+| `FreeSpaceManagerImpl` | Logs page changes via transactions and container opens via `logNonTransactionRelatedOperation`. The constructor accepts a log manager but does not use it directly. | Replay container opens before operations that need those containers. |
+| `BTreeIndexManagerImpl` | A structural change such as a split can stamp several pages with one LSN. | Persist only a subset of the pages, restart and repeat redo. Check the LSN reference comparison in `undoDelete` with separately deserialised equal values. |
+| `TupleManagerImpl` | Logs changes and compensation records and checks page LSNs after reacquiring pages. | Roll back a multi-page tuple update across rollover and verify the contents after restart. |
+| `DatabaseImpl` outside RSS | Table creation uses virtual page (0, 0) for logging. | Include table creation in integration tests. Avoid assuming every record corresponds to a distinct physical data page. |
+
+For a transaction with logged updates, `prepare` normally requests a flush
+of `TrxPrepare`, then `endTransaction` requests another for `TrxEnd`. A
+read-only transaction without pending actions avoids this work. Abort forces
+`TrxAbort` before undo. Savepoint rollback requests a flush through the
+transaction's last LSN.
+
+Group commit can share work across callers. The second request from one
+commit follows completion of the first. Measure physical forces per commit
+alongside latency and review both barriers in `tx` before changing either.
+Commit holds the transaction manager latch in shared mode, so the writer
+must be able to finish without taking that latch exclusively.
 
 ## Requirements for the replacement
 
@@ -131,6 +159,32 @@ These are source inspection findings. No fault-injection tests have run yet.
 | WAL-003 | High | `handleFlushRequest_` advances the durable LSN after writes. The ordinary write path does not explicitly flush the active containers. Use a storage double that distinguishes written and forced bytes, with buffered writes and explicit forcing configured. After a successful flush, simulate losing all unforced writes. Check control files too. |
 | WAL-004 | High | `scanToEof` treats every exception from `read` as end of log and writes the resulting anchor. Inject a read failure in a known durable record. Distinguish that error from an incomplete final append and verify that recovery does not silently shorten the log. |
 | WAL-005 | High | With `log.disableFlushRequests=true` and a clean anchor, dirty-page eviction can bypass the requested WAL force. Use a storage double to check whether a data page can reach persistent storage before its log record. |
+| WAL-006 | High | The transaction manager calls `setCheckpointLsn(begin, lowWaterMark)` before `flush(end)`. This updates the live anchor seen by the cleaner. A switch can also persist the anchor. Force rollover between begin and end, pause before forcing the end and run cleanup. Crash after the anchor write. Verify that restart can still select a complete checkpoint and read all required older records. |
+
+## First-pass tests
+
+[TestWalContract](../../projects/simpledbm-rss/src/test/java/org/simpledbm/rss/impl/wal/TestWalContract.java)
+uses the public WAL operations after factory setup. It checks three behaviours.
+
+- Read the supplied byte range after the caller reuses its array, without
+  requesting a flush.
+- Flush through a specified record, allow a larger batch and verify that an
+  older request cannot move the reported durable LSN backwards.
+- Verify that the logical file index actually changes, then reopen after clean
+  shutdown and check an earlier direct read and inclusive scans in both
+  directions across the boundary.
+
+The existing 20 focused tests passed on JDK 25. With the three new tests,
+all 23 passed. The new class also passed ten consecutive runs with assertions
+enabled. Reproduce the focused suite from the repository root with
+
+```powershell
+mvn -B -f build/pom.xml -pl :simpledbm-rss -am "-Dtest=TestWalContract,TestLsn,TestLogManager,TestTransactionManager2,TestBufferManager" "-Dsurefire.failIfNoSpecifiedTests=false" test
+```
+
+These tests observe reported durability and clean restart. Background writes
+can still occur. Proving physical persistence and crash recovery requires the
+fault tests above. No production code or file format changed in this pass.
 
 ## Candidate design
 

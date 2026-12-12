@@ -19,7 +19,7 @@ then link it in the table and update its status as work progresses.
 | --- | --- | --- | --- | --- |
 | 1 | `st` | Storage containers, factory and manager. File I/O, durability, locking and resource ownership | [st.md](st.md) | First pass complete, follow-ups recorded |
 | 2 | `latch` | Latch compatibility, ownership, upgrades, downgrades and wakeups | [latch.md](latch.md) | First pass complete, follow-ups recorded |
-| 3 | `wal` | Write-ahead logging. Log sequence numbers, flush ordering, rollover and restart | [wal.md](wal.md) | Initial design review |
+| 3 | `wal` | Trace callers and test the public contract for append, flush, reads and scans | [wal.md](wal.md) | First pass complete, risks recorded |
 | 4 | `pm` | Page identity, serialization, checksums and page I/O | `pm.md` | Pending |
 | 5 | `sp` | Slotted pages. Slot reuse, compaction and free space accounting | `sp.md` | Pending |
 | 6 | `locking` | Lock compatibility, conversions, timeouts and deadlock detection | `locking.md` | Pending |
@@ -29,13 +29,17 @@ then link it in the table and update its status as work progresses.
 | 10 | `loc` | Shared location API and factory contracts | `loc.md` | Pending |
 | 11 | `im` | Index API and B-tree implementation. Search, splits, merges, scans and recovery | `im.md` | Pending |
 | 12 | `tuple` | Tuple storage, updates, deletion, scans and recovery | `tuple.md` | Pending |
+| 13 | `wal` | Finalise the specification, reproduce failures, implement and benchmark the replacement, then run the full regression suite | [wal.md](wal.md) | Deferred until after `tuple` |
 
 ### Dependency notes
 
 - `ObjectRegistry` belongs to `simpledbm-common`. Storage and latches are
   independent starting points within RSS. Storage also supports both log and
   page I/O.
-- Review `wal` before `pm` because the page API uses `wal.Lsn`.
+- Review the WAL contract before `pm` because the page API uses `wal.Lsn`.
+  During each subsequent review, add any new WAL requirements and recovery
+  scenarios to [wal.md](wal.md) and link the package finding. Address blocking
+  defects as they arise. Revisit the design after reviewing all consumers.
 - The `bm` and `tx` APIs reference each other. Review buffer behaviour first,
   then revisit their shared assumptions during transaction recovery tests.
 - Review the shared `loc` API before its index and tuple consumers. The
