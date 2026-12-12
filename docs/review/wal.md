@@ -65,6 +65,14 @@ must be able to finish without taking that latch exclusively.
   from that barrier. The existing `log.disableFlushRequests` option can skip
   both callers' requests when the anchor is clean. Test this explicitly.
 
+The [buffer review](bm.md) exercised failed flushes and stores with an
+instrumented log and page manager. If `flush(pageLsn)` throws, the page
+must remain dirty and no data write may start. A later write attempt must
+request the barrier again. BM-004 and BM-007 also affect retention. Include
+a pinned dirty page at checkpoint and a clean update fix followed by a much
+later modification in the rollover and restart tests. The buffer tests
+cannot establish physical durability or rule out WAL-005.
+
 ### Recovery scans and direct reads
 
 Recovery is a primary consumer of the WAL. Preserve these access patterns in

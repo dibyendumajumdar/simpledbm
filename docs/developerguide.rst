@@ -1738,7 +1738,7 @@ LRU end.
 Interactions with other modules
 ===============================
 The Buffer Manager interacts with the Log Manager and the Page
-Manager modules. It needs the help of the PageFactory in order to
+Manager modules. It calls the Page Manager to
 instantiate new pages, read pages from disk, and write out dirty
 pages to disk. In order to support the Write Ahead Log protocol, the
 Buffer Manager must ensure that all logs related to the page in
@@ -1756,43 +1756,20 @@ Operations
 
 Creating a Buffer Manager instance
 ----------------------------------
-A Buffer Manager instance has a dependency on Log Manager and Page
-Factory. These in turn depend upon a few other modules. The
-following sample code illustrates the steps required to create a
-Buffer Manager instance.
+With the platform, log manager and page manager initialized, create
+and start the buffer manager as follows::
 
-::
-
-    LogFactory factory = new LogFactoryImpl();
     Properties properties = new Properties();
-    properties.setProperty("log.ctl.1", "ctl.a");
-    properties.setProperty("log.ctl.2", "ctl.b");
+    properties.setProperty("bufferpool.numbuffers", "50");
+    BufferManager bufmgr = new BufferManagerImpl(platform, logManager,
+            pageManager, properties);
+    bufmgr.start();
 
-    // Create Storage Factory instance
-    StorageContainerFactory storageFactory =
-        new FileStorageContainerFactory();
-    // Open Log
-    LogMgr log = factory.openLog(storageFactory, properties);
-    // Create Object Registry
-    ObjectFactory objectFactory = new ObjectFactoryImpl();
-    // Create Storage Manager instance
-    StorageManager storageManager = new StorageManagerImpl();
-    // Create Latch Factory
-    LatchFactory latchFactory = new LatchFactoryImpl();
-    // Create Page Factory
-    PageFactory pageFactory = new PageFactoryImpl(objectFactory,
-        storageManager, latchFactory);
-    // Create a Buffer Manager intance with a Buffer Pool of
-    // 50 pages and a hash table of 101 buckets
-    BufMgrImpl bufmgr = new BufMgrImpl(logmgr, pageFactory, 50, 101);
-
-Note that when creating a Buffer Manager instance, you can set the
-size of the Buffer Pool and also the size of the Hash table.
-
-A Buffer Manager instance has a one to one relationship with a Page
-Factory. Hence all pages managed by the Buffer Manager instance will
-be of the same size; the page size is determined by the Page
-Factory.
+The properties constructor defaults to 500 frames. It selects a hash
+table size based on the frame count. All frames use the page size
+specified by the page manager. The background writer runs with a
+fixed delay of 5000 milliseconds by default, configured through
+``bufferpool.writerSleepInterval``.
 
 Fixing Pages in the Buffer Pool
 -------------------------------
@@ -1829,12 +1806,12 @@ Following code sample shows how page is fixed:
 
 ::
 
-  // Fix page as New (the second parameter). The page type is mypage.
+  // Fix a new page using its registered integer type code.
   // This page type should have been registered with the Object Registry
   // prior to this call. The page will be latched in Exclusive mode.
   // The last parameter is a hint for the LRU replacement algorithm.
   BufferAccessBlock bab = bufmgr.fixExclusive(new PageId(1, 0),
-    true, "mypage", 0);
+    true, TYPE_MYPAGE, 0);
 
 As shown above, when a page is fixed, the Buffer Manager returns a
 BufferAccessBlock which contains a reference to the desired page.
@@ -1857,7 +1834,8 @@ modification to proceed as follows:
 
 3. Modify the page contents.
 
-4. Set the Page LSN of the page and mark the page as dirty.
+4. Call ``bab.setDirty(lsn)`` with the LSN of the update. This sets the
+   page LSN and immediately includes the page in checkpoint scans.
 
 5. Unfix the page.
 
@@ -1880,6 +1858,33 @@ be fixed. A fixed page cannot be removed from the Buffer Pool.
 
 It is also advisable to keep pages fixed for a short duration only.
 If necessary the same page can be fixed again.
+
+Writeback, eviction and shutdown
+--------------------------------
+
+The first update or exclusive fix samples the current log position as
+a conservative recovery LSN. If the last user unfixes the page without
+making it dirty, that sample expires. A dirty page keeps its recovery
+position until successful writeback or invalidation. The writer skips
+pinned pages when choosing work.
+
+For a logged page, the manager first flushes the log through the page
+LSN, then stores the page. A shared reader may pin it while the write is
+in progress. In that case a successful write still cleans the page, but
+eviction must find another frame. Update and exclusive callers wait for
+the write to finish.
+
+A failed log flush prevents the data write. Either a failed flush or
+a failed store releases the write reservation and wakes waiters. Valid
+pages remain dirty for retry. If loading a replacement fails, the manager
+removes the pending lookup and returns any frame it acquired. Exhausting
+all frames still stops the manager, as does a scheduled writer failure.
+
+Before dropping a container, prevent further access to it. Invalidation
+discards its dirty state and waits for outstanding writes. Before
+shutdown, finish client operations and unfix all pages. Keep the WAL
+and storage open until ``shutdown()`` has drained the scheduled writer
+and completed its final pass.
 
 ===================
 Transaction Manager

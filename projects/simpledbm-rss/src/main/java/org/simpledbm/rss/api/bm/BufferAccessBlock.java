@@ -63,7 +63,8 @@ public interface BufferAccessBlock {
 
     /**
      * Marks the page as dirty. Only applicable if the page was obtained for
-     * exclusive access.
+     * exclusive access. The page becomes visible to checkpoint scans now.
+     * A writer can start flushing it only after the last pin is released.
      * 
      * @param lsn Lsn of the log record that represents the modifications made
      *            to the page.

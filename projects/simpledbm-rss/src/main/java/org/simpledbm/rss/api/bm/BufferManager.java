@@ -60,9 +60,9 @@ public interface BufferManager {
     public void start();
 
     /**
-     * Shuts down the Buffer Manager instance. Any background threads will be
-     * stopped. It is recommended that the Buffer Manager writes all dirty pages
-     * to disk before shutting down.
+     * Stops the scheduled writer, waits for any active run and makes a final
+     * pass over dirty pages. Callers must finish their work and unfix all
+     * pages before shutdown. Keep the log and storage available until it returns.
      */
     public void shutdown();
 
@@ -132,7 +132,8 @@ public interface BufferManager {
 
     /**
      * Returns information about dirty pages in the Buffer Pool. This method is
-     * called by the Transaction Manager during checkpoints.
+     * called by the Transaction Manager during checkpoints. A valid page is
+     * included as soon as it is marked dirty, even if it is still fixed.
      * <p>
      * For each dirty page, the Buffer Manager must return the
      * {@link DirtyPageInfo#getPageId() pageId} and
@@ -164,16 +165,18 @@ public interface BufferManager {
     public void updateRecoveryLsns(DirtyPageInfo[] dirty_pages);
 
     /**
-     * Marks all pages of specified container as invalid. Usually this means
-     * that the container has been dropped.
+     * Discards cached pages of a dropped container and waits for current
+     * writes to finish. The caller must prevent concurrent loads or new
+     * accesses to the container during the drop.
      * 
      * @param containerId ID of the container that is to be invalidated
      */
     void invalidateContainer(int containerId);
 
     /**
-     * Requests that buffers be flushed to disk. Note that this is a hint only;
-     * the buffer manager is not required to honor this request.
+     * Requests a pass over dirty buffers. Fixed pages and pages already
+     * involved in I/O may be skipped. A failed write leaves a valid page
+     * dirty and releases the write reservation.
      */
     void writeBuffers();
 }

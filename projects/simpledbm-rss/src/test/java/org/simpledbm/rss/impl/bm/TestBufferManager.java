@@ -31,9 +31,12 @@
  */
 package org.simpledbm.rss.impl.bm;
 
-import java.io.File;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Properties;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import junit.framework.Test;
@@ -85,6 +88,18 @@ public class TestBufferManager extends BaseTestCase {
     static public class MyPage extends Page {
 
         int i = 0;
+
+        boolean tryUpgrade() {
+            return lock.tryUpgradeUpdateLock();
+        }
+
+        boolean tryUpdate() {
+            return lock.tryUpdateLock();
+        }
+
+        boolean tryExclusive() {
+            return lock.tryExclusiveLock();
+        }
 
         MyPage(PageManager pageFactory, int type, PageId pageId) {
             super(pageFactory, type, pageId);
@@ -148,8 +163,6 @@ public class TestBufferManager extends BaseTestCase {
                 pageFactory, 3, 11);
 
         String name = "testfile.dat";
-        File file = new File(name);
-        file.delete();
 
         StorageContainer sc = storageFactory.create(name);
         storageManager.register(1, sc);
@@ -164,7 +177,7 @@ public class TestBufferManager extends BaseTestCase {
         page.i = 534;
         bab.setDirty(new Lsn(97, 45));
         bab.unfix();
-        bufmgr.signalBufferWriter();
+        bufmgr.writeBuffers();
         bab = bufmgr.fixShared(new PageId(1, 0), 0);
         page = (MyPage) bab.getPage();
         // System.out.println("Retrieved page contents = " + page);
@@ -213,78 +226,54 @@ public class TestBufferManager extends BaseTestCase {
                 objectFactory, storageManager, latchFactory, properties);
         final BufferManager bufmgr = new BufferManagerImpl(platform, null,
                 pageFactory, 3, 11);
-        final AtomicInteger errCount = new AtomicInteger(0);
         String name = "testfile.dat";
-        StorageContainer sc = storageFactory.create(name);
-        storageManager.register(1, sc);
-        objectFactory.registerSingleton(TYPE_MYPAGE, new MyPage.MyPageFactory(
-                pageFactory));
-
+        storageManager.register(1, storageFactory.create(name));
+        objectFactory.registerSingleton(TYPE_MYPAGE, new MyPage.MyPageFactory(pageFactory));
         bufmgr.start();
-
-        Runnable r1 = new Runnable() {
-            public void run() {
-                PageId pageId = new PageId(1, 1);
-                BufferAccessBlock bab = null;
-                try {
-                    bab = bufmgr.fixExclusive(pageId, false, TYPE_MYPAGE, 0);
-                    // System.err.println(Thread.currentThread().getName()
-                    //        + ": Fixed page " + pageId);
-                    Thread.sleep(300);
-                    bab.setDirty(new Lsn());
-                    // System.err.println(Thread.currentThread().getName()
-                    //        + ": Unfixing page " + pageId);
-                    bab.unfix();
-                } catch (Exception e) {
-                    e.printStackTrace();
-                    errCount.incrementAndGet();
+        try {
+            PageId id = new PageId(1, 1);
+            BufferAccessBlock first = bufmgr.fixExclusive(id, true, TYPE_MYPAGE, 0);
+            MyPage page = (MyPage) first.getPage();
+            CountDownLatch attempted = new CountDownLatch(2);
+            var writers = new ArrayList<FutureTask<Void>>();
+            try {
+                for (int i = 0; i < 2; i++) {
+                    FutureTask<Void> writer = new FutureTask<>(() -> {
+                        assertFalse(page.tryExclusive());
+                        attempted.countDown();
+                        BufferAccessBlock handle = bufmgr.fixExclusive(id, false, TYPE_MYPAGE, 0);
+                        try {
+                            assertSame(page, handle.getPage());
+                            page.i++;
+                            handle.setDirty(new Lsn());
+                        } finally {
+                            handle.unfix();
+                        }
+                        return null;
+                    });
+                    writers.add(writer);
+                    Thread.ofPlatform().daemon().start(writer);
                 }
+                assertTrue(attempted.await(5, TimeUnit.SECONDS));
+                page.i++;
+                first.setDirty(new Lsn());
+            } finally {
+                first.unfix();
             }
-        };
-
-        Runnable r2 = new Runnable() {
-            public void run() {
-                PageId pageId = new PageId(1, 1);
-                BufferAccessBlock bab = null;
-                try {
-                    bab = bufmgr.fixExclusive(pageId, false, TYPE_MYPAGE, 0);
-                    // System.err.println(Thread.currentThread().getName()
-                    //        + ": Fixed page " + pageId);
-                    bab.setDirty(new Lsn());
-                    //System.err.println(Thread.currentThread().getName()
-                    //        + ": Unfixing page " + pageId);
-                    bab.unfix();
-                } catch (Exception e) {
-                    e.printStackTrace();
-                    errCount.incrementAndGet();
-                }
+            for (FutureTask<Void> writer : writers) {
+                writer.get(5, TimeUnit.SECONDS);
             }
-        };
-
-        BufferAccessBlock bufab;
-        bufab = bufmgr.fixExclusive(new PageId(1, 1), true, TYPE_MYPAGE, 0);
-        bufab.setDirty(new Lsn());
-        bufab.unfix();
-
-        Thread t1;
-        Thread t2;
-        Thread t3;
-
-        t1 = new Thread(r1, "Thread 1");
-        t2 = new Thread(r1, "Thread 2");
-        t2.start();
-        t1.start();
-        Thread.sleep(100);
-
-        t3 = new Thread(r2, "Thread 3");
-        t3.start();
-        t1.join();
-        t2.join();
-        t3.join();
-
-        bufmgr.shutdown();
-        storageManager.shutdown();
-        storageFactory.delete("testfile.dat");
+            BufferAccessBlock result = bufmgr.fixShared(id, 0);
+            try {
+                assertEquals(3, ((MyPage) result.getPage()).i);
+            } finally {
+                result.unfix();
+            }
+        } finally {
+            bufmgr.shutdown();
+            storageManager.shutdown();
+            storageFactory.delete(name);
+        }
     }
 
     /**
@@ -400,7 +389,8 @@ public class TestBufferManager extends BaseTestCase {
             threads[i].start();
         }
         for (int i = 0; i < threads.length; i++) {
-            threads[i].join();
+            threads[i].join(30000);
+            assertFalse("Buffer worker failed to finish", threads[i].isAlive());
         }
         assertEquals(0, errCount.get());
         /* Verify that the test was successful */
@@ -435,187 +425,15 @@ public class TestBufferManager extends BaseTestCase {
         runtests(3);
     }
 
-    /**
-     * Test that update mode latch do not block readers.
-     */
     public void testCase6() throws Exception {
-        Properties properties = new Properties();
-        properties
-                .setProperty("storage.basePath", "testdata/TestBufferManager");
-        properties.setProperty("logging.properties.file",
-                "classpath:simpledbm.logging.properties");
-        properties.setProperty("logging.properties.type", "log4j");
-//        final Platform platform = new PlatformImpl(properties);
-        final StorageContainerFactory storageFactory = new FileStorageContainerFactory(
-                platform, properties);
-        final ObjectRegistry objectFactory = new ObjectRegistryImpl(platform,
-                properties);
-        final StorageManager storageManager = new StorageManagerImpl(platform,
-                properties);
-        final LatchFactory latchFactory = new LatchFactoryImpl(platform,
-                properties);
-        final PageManager pageFactory = new PageManagerImpl(platform,
-                objectFactory, storageManager, latchFactory, properties);
-        final BufferManager bufmgr = new BufferManagerImpl(platform, null,
-                pageFactory, 3, 11);
-        final AtomicInteger sync = new AtomicInteger(0);
-
-        Thread t1 = new Thread() {
-            @Override
-            public void run() {
-                try {
-                    PageId pageId = new PageId(1, 0);
-                    BufferAccessBlock bab = null;
-                    assertTrue(sync.compareAndSet(1, 2));
-                    System.err
-                            .println("T2 (2) Trying to obtain shared latch on page");
-                    bab = bufmgr.fixShared(pageId, 0);
-                    assertTrue(sync.compareAndSet(2, 3));
-                    System.err.println("T2 (3) Obtained shared latch on page");
-                    Thread.sleep(250);
-                    assertTrue(sync.compareAndSet(4, 5));
-                    System.err.println("T2 (5) Releasing shared latch on page");
-                    bab.unfix();
-                } catch (Exception e) {
-                    e.printStackTrace();
-                }
-            }
-        };
-
-        String name = "testfile.dat";
-        StorageContainer sc = storageFactory.create(name);
-        storageManager.register(1, sc);
-        objectFactory.registerSingleton(TYPE_MYPAGE, new MyPage.MyPageFactory(
-                pageFactory));
-
-        bufmgr.start();
-
-        try {
-            BufferAccessBlock bufab;
-            bufab = bufmgr.fixExclusive(new PageId(1, 0), true, TYPE_MYPAGE, 0);
-            bufab.setDirty(new Lsn());
-            bufab.unfix();
-
-            System.err.println("T1 (1) Locking page in UPDATE mode");
-            assertTrue(sync.compareAndSet(0, 1));
-            bufab = bufmgr.fixForUpdate(new PageId(1, 0), 0);
-            t1.start();
-            Thread.sleep(100);
-            assertTrue(sync.compareAndSet(3, 4));
-            System.err.println("T1 (4) Upgrading lock to Exclusive");
-            bufab.upgradeUpdateLatch();
-            assertTrue(bufab.isLatchedExclusively());
-            assertTrue(sync.compareAndSet(5, 6));
-            System.err.println("T1 (6) Lock upgraded to Exclusive");
-            System.err.println("T1 (7) Downgrading lock to Update");
-            bufab.downgradeExclusiveLatch();
-            assertTrue(bufab.isLatchedForUpdate());
-            assertTrue(sync.compareAndSet(6, 7));
-            System.err.println("T1 (8) Releasing Update latch on page");
-            bufab.unfix();
-            t1.join(2000);
-            assertTrue(!t1.isAlive());
-        } finally {
-            bufmgr.shutdown();
-            storageManager.shutdown();
-            storageFactory.delete("testfile.dat");
-        }
+        checkUpdateAndReader(true);
     }
 
-    /**
-     * Test that update mode latch blocks readers.
-     */
-    public void disabledTestCase6() throws Exception {
-
-        // This test has been disabled because of the change in
-        // lock mode that makes SHARED locks compatible with
-        // UPDATE locks. 
-        Properties properties = new Properties();
-        properties
-                .setProperty("storage.basePath", "testdata/TestBufferManager");
-        properties.setProperty("logging.properties.file",
-                "classpath:simpledbm.logging.properties");
-        properties.setProperty("logging.properties.type", "log4j");
-//        final Platform platform = new PlatformImpl(properties);
-        final StorageContainerFactory storageFactory = new FileStorageContainerFactory(
-                platform, properties);
-        final ObjectRegistry objectFactory = new ObjectRegistryImpl(platform,
-                properties);
-        final StorageManager storageManager = new StorageManagerImpl(platform,
-                properties);
-        final LatchFactory latchFactory = new LatchFactoryImpl(platform,
-                properties);
-        final PageManager pageFactory = new PageManagerImpl(platform,
-                objectFactory, storageManager, latchFactory, properties);
-        final BufferManager bufmgr = new BufferManagerImpl(platform, null,
-                pageFactory, 3, 11);
-        final AtomicInteger sync = new AtomicInteger(0);
-
-        Thread t1 = new Thread() {
-            @Override
-            public void run() {
-                try {
-                    PageId pageId = new PageId(1, 0);
-                    BufferAccessBlock bab = null;
-                    assertTrue(sync.compareAndSet(1, 2));
-                    System.err
-                            .println("T2 (2) Trying to obtain shared latch on page");
-                    bab = bufmgr.fixShared(pageId, 0);
-                    assertTrue(sync.compareAndSet(5, 6));
-                    System.err.println("T2 (6) Obtained shared latch on page");
-                    bab.unfix();
-                } catch (Exception e) {
-                    e.printStackTrace();
-                }
-            }
-        };
-
-        String name = "testfile.dat";
-        StorageContainer sc = storageFactory.create(name);
-        storageManager.register(1, sc);
-        objectFactory.registerSingleton(TYPE_MYPAGE, new MyPage.MyPageFactory(
-                pageFactory));
-
-        bufmgr.start();
-
-        try {
-            BufferAccessBlock bufab;
-            bufab = bufmgr.fixExclusive(new PageId(1, 0), true, TYPE_MYPAGE, 0);
-            bufab.setDirty(new Lsn());
-            bufab.unfix();
-
-            System.err.println("T1 (1) Locking page in UPDATE mode");
-            assertTrue(sync.compareAndSet(0, 1));
-            bufab = bufmgr.fixForUpdate(new PageId(1, 0), 0);
-            t1.start();
-            Thread.sleep(100);
-            assertTrue(sync.compareAndSet(2, 3));
-            System.err.println("T1 (3) Upgrading lock to Exclusive");
-            bufab.upgradeUpdateLatch();
-            assertTrue(bufab.isLatchedExclusively());
-            assertTrue(sync.compareAndSet(3, 4));
-            System.err.println("T1 (4) Downgrading lock to Update");
-            bufab.downgradeExclusiveLatch();
-            assertTrue(bufab.isLatchedForUpdate());
-            assertTrue(sync.compareAndSet(4, 5));
-            System.err.println("T1 (5) Releasing Update latch on page");
-            bufab.unfix();
-            t1.join(2000);
-            assertTrue(!t1.isAlive());
-        } finally {
-            bufmgr.shutdown();
-            storageManager.shutdown();
-            storageFactory.delete("testfile.dat");
-        }
-    }
-
-    /*
-     * Test that Update mode access is possible when page is
-     * held in shared mode. Also test that update mode conflicts with
-     * update mode.
-     */
     public void testCase7() throws Exception {
+        checkUpdateAndReader(false);
+    }
 
+    private void checkUpdateAndReader(boolean updateFirst) throws Exception {
         Properties properties = new Properties();
         properties
                 .setProperty("storage.basePath", "testdata/TestBufferManager");
@@ -635,69 +453,61 @@ public class TestBufferManager extends BaseTestCase {
                 objectFactory, storageManager, latchFactory, properties);
         final BufferManager bufmgr = new BufferManagerImpl(platform, null,
                 pageFactory, 3, 11);
-        final AtomicInteger sync = new AtomicInteger(0);
-
-        Thread t1 = new Thread() {
-            @Override
-            public void run() {
+        String name = "testfile.dat";
+        storageManager.register(1, storageFactory.create(name));
+        objectFactory.registerSingleton(TYPE_MYPAGE, new MyPage.MyPageFactory(pageFactory));
+        bufmgr.start();
+        try {
+            PageId id = new PageId(1, 0);
+            BufferAccessBlock initial = bufmgr.fixExclusive(id, true, TYPE_MYPAGE, 0);
+            initial.setDirty(new Lsn());
+            initial.unfix();
+            CountDownLatch acquired = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            FutureTask<Void> worker = new FutureTask<>(() -> {
+                BufferAccessBlock other = updateFirst ? bufmgr.fixShared(id, 0)
+                        : bufmgr.fixForUpdate(id, 0);
                 try {
-                    PageId pageId = new PageId(1, 0);
-                    BufferAccessBlock bab = null;
-                    assertTrue(sync.compareAndSet(1, 2));
-                    System.err
-                            .println("T2 (2) Trying to obtain UPDATE latch on page");
-                    bab = bufmgr.fixForUpdate(pageId, 0);
-                    assertTrue(sync.compareAndSet(2, 3));
-                    System.err
-                            .println("T2 (3) Obtained UPDATE latch on page, waiting");
-                    Thread.sleep(1000);
-                    assertTrue(sync.compareAndSet(5, 6));
-                    System.err.println("T2 (6) Releasing Update latch on page");
-                    bab.unfix();
-                } catch (Exception e) {
-                    e.printStackTrace();
+                    assertTrue(updateFirst ? other.isLatchedShared() : other.isLatchedForUpdate());
+                    acquired.countDown();
+                    assertTrue(release.await(10, TimeUnit.SECONDS));
+                } finally {
+                    other.unfix();
+                }
+                return null;
+            });
+            BufferAccessBlock first = updateFirst ? bufmgr.fixForUpdate(id, 0)
+                    : bufmgr.fixShared(id, 0);
+            try {
+                MyPage page = (MyPage) first.getPage();
+                Thread.ofPlatform().daemon().start(worker);
+                assertTrue(acquired.await(5, TimeUnit.SECONDS));
+                if (updateFirst) {
+                    assertFalse(page.tryUpgrade());
+                    release.countDown();
+                    first.upgradeUpdateLatch();
+                    assertTrue(first.isLatchedExclusively());
+                    first.downgradeExclusiveLatch();
+                    assertTrue(first.isLatchedForUpdate());
+                } else {
+                    assertFalse(page.tryUpdate());
+                    first.unfix();
+                    first = null;
+                    release.countDown();
+                    first = bufmgr.fixForUpdate(id, 0);
+                    assertTrue(first.isLatchedForUpdate());
+                }
+            } finally {
+                release.countDown();
+                if (first != null) {
+                    first.unfix();
                 }
             }
-        };
-
-        String name = "testfile.dat";
-        StorageContainer sc = storageFactory.create(name);
-        storageManager.register(1, sc);
-        objectFactory.registerSingleton(TYPE_MYPAGE, new MyPage.MyPageFactory(
-                pageFactory));
-
-        bufmgr.start();
-
-        try {
-            BufferAccessBlock bufab;
-            bufab = bufmgr.fixExclusive(new PageId(1, 0), true, TYPE_MYPAGE, 0);
-            bufab.setDirty(new Lsn());
-            bufab.unfix();
-
-            assertTrue(sync.compareAndSet(0, 1));
-            System.err.println("T1 (1) Locking page in SHARED mode");
-            bufab = bufmgr.fixShared(new PageId(1, 0), 0);
-            t1.start();
-            Thread.sleep(100);
-            assertTrue(sync.compareAndSet(3, 4));
-            System.err.println("T1 (4) Releasing SHARED latch on page");
-            bufab.unfix();
-            assertTrue(sync.compareAndSet(4, 5));
-            System.err.println("T1 (5) Obtaining UPDATE mode latch");
-            bufab = bufmgr.fixForUpdate(new PageId(1, 0), 0);
-            assertTrue(bufab.isLatchedForUpdate());
-            assertTrue(sync.compareAndSet(6, 7));
-            System.err.println("T1 (7) Obtained Update latch");
-            assertTrue(sync.compareAndSet(7, 8));
-            System.err.println("T1 (8) Releasing Update latch on page");
-            bufab.unfix();
-
-            t1.join(2000);
-            assertTrue(!t1.isAlive());
+            worker.get(5, TimeUnit.SECONDS);
         } finally {
             bufmgr.shutdown();
             storageManager.shutdown();
-            storageFactory.delete("testfile.dat");
+            storageFactory.delete(name);
         }
     }
 

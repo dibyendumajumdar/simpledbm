@@ -91,6 +91,7 @@ public final class BufferManagerImpl implements BufferManager {
     private static final int LATCH_EXCLUSIVE = 2;
     private static final int LATCH_UPDATE = 3;
     private static final int LATCH_SHARED = 1;
+    private static final Lsn NO_RECOVERY_LSN = new Lsn();
 
     final Logger log;
 
@@ -155,7 +156,7 @@ public final class BufferManagerImpl implements BufferManager {
     /**
      * Background thread for writing dirty pages.
      */
-    //    private Thread bufferWriter;
+    private final BufferWriter writerTask = new BufferWriter(this);
     private ScheduledFuture<?> bufferWriter;
 
     /**
@@ -195,8 +196,6 @@ public final class BufferManagerImpl implements BufferManager {
     // Buffer Manager messages
     static final Message m_EM0001 = new Message('R', 'M', MessageType.ERROR, 1,
             "Error occurred while shutting down Buffer Manager");
-    static final Message m_EM0002 = new Message('R', 'M', MessageType.ERROR, 2,
-            "Error occurred while attempting to read page {0}");
     static final Message m_EM0003 = new Message(
             'R',
             'M',
@@ -337,17 +336,11 @@ public final class BufferManagerImpl implements BufferManager {
          * Setup background thread for buffer writer.
          */
         bufferWriter = platform.getScheduler().scheduleWithFixedDelay(
-                Priority.SERVER_TASK, new BufferWriter(this),
+                Priority.SERVER_TASK, writerTask,
                 bufferWriterSleepInterval, bufferWriterSleepInterval,
                 TimeUnit.MILLISECONDS);
         log.info(this.getClass(), "run",
                 new MessageInstance(m_IM0011).toString());
-    }
-
-    /**
-     * Wakes up the Buffer Writer thread.
-     */
-    void signalBufferWriter() {
     }
 
     /**
@@ -363,7 +356,10 @@ public final class BufferManagerImpl implements BufferManager {
     public void shutdown() {
         setStop();
         bufferWriter.cancel(false);
-        writeBuffers();
+        // Cancellation prevents subsequent runs but does not join an active write.
+        synchronized (writerTask) {
+            writeBuffers();
+        }
         dumpStatistics();
         log.info(this.getClass(), "run",
                 new MessageInstance(m_IM0012).toString());
@@ -425,9 +421,8 @@ public final class BufferManagerImpl implements BufferManager {
                          * If the buffer is pinned or is waiting for IO, then
                          * skip
                          */
-                        if (nextBcb.isValid()
-                                && (nextBcb.isInUse() || nextBcb.isBeingRead() || nextBcb
-                                        .isBeingWritten())) {
+                        if (nextBcb.isInUse() || nextBcb.isBeingRead()
+                                || nextBcb.isBeingWritten()) {
                             if (log.isDebugEnabled()) {
                                 log
                                         .debug(
@@ -485,7 +480,7 @@ public final class BufferManagerImpl implements BufferManager {
              * ourselves.
              */
             if (doWrite) {
-                flushUsingWriteAheadLogProtocol(victim);
+                writePage(victim, true);
             }
 
             /*
@@ -532,8 +527,6 @@ public final class BufferManagerImpl implements BufferManager {
                         lru.remove(victim);
                         /* Remove BCB from Hash Chain */
                         bucket.chain.remove(victim);
-                        victim.setRecoveryLsn(new Lsn());
-                        victim.setDirty(false);
                         victim.setBeingWritten(false);
                         victim.signalIOCompleted();
                         victim.setInvalid(true);
@@ -566,6 +559,7 @@ public final class BufferManagerImpl implements BufferManager {
             if (bcb.isValid() && (bcb.isBeingRead() || bcb.isBeingWritten())) {
                 bcb.awaitIOCompletion();
             }
+            checkStatus();
         } finally {
             bcb.unlock();
         }
@@ -673,7 +667,6 @@ public final class BufferManagerImpl implements BufferManager {
                     assert nextBcb.isBeingRead();
                     assert nextBcb.isInUse();
                     assert nextBcb.isValid();
-                    assert nextBcb.isNewBuffer();
                 }
             } finally {
                 bucket.unlockExclusive();
@@ -697,97 +690,62 @@ public final class BufferManagerImpl implements BufferManager {
          * that frameIndex == -1 and wait for us to finish IO.
          */
 
-        /* Get an empty buffer pool slot */
-        int frameNo = getFrame();
-
-        if (frameNo == -1) {
-            /*
-             * Failed to obtain a frame, a fatal error.
-             * This can happen if there aren't enough pages in the bufferpool
-             * to satisfy all concurrent requests or if the system is leaking
-             * pages (i.e., failing to unfix() pages are use).
-             */
-            setStop();
-            exceptionHandler.errorThrow(this.getClass(),
-                    "locatePage", new BufferManagerException(
-                            new MessageInstance(m_EM0004, pageId)));
-        }
-
-        assert bufferpool[frameNo] == null;
-
-        if (isNew) {
-            /*
-             *  If it is a new page, we do not need to read the page.
-             */
-            bufferpool[frameNo] = pageFactory.getInstance(pagetype, pageId);
-        } else {
-            boolean readOk = false;
+        int frameNo = -1;
+        boolean published = false;
+        try {
+            frameNo = getFrame();
+            if (frameNo == -1) {
+                setStop();
+                exceptionHandler.errorThrow(getClass(), "locatePage",
+                        new BufferManagerException(new MessageInstance(m_EM0004, pageId)));
+            }
+            assert bufferpool[frameNo] == null;
+            Page page = isNew ? pageFactory.getInstance(pagetype, pageId)
+                    : pageFactory.retrieve(pageId);
+            assert pageId.equals(page.getPageId());
+            nextBcb.lock();
             try {
-                /*
-                 * Note that while reading the page, we do not hold any
-                 * latches/locks.
-                 */
-                bufferpool[frameNo] = pageFactory.retrieve(pageId);
-                readOk = true;
+                // Keep the read placeholder private until all fallible work is done.
+                captureRecoveryLsn(nextBcb, latchMode);
+                BufferAccessBlockImpl handle = new BufferAccessBlockImpl(this, nextBcb, page);
+                bufferpool[frameNo] = page;
+                nextBcb.setFrameIndex(frameNo);
+                published = true;
+                nextBcb.signalIOCompleted();
+                return handle;
             } finally {
-                if (!readOk) {
-                    /*
-                     * This is not neat, but we want to leave things in a tidy
-                     * state. We want to remove the invalid BCB from the hash chain,
-                     * and return the buffer pool frame to the freelist. 
-                     */
-                    log.error(this.getClass(), "locatePage",
-                            new MessageInstance(m_EM0002, pageId).toString());
-                    bucket.lockExclusive();
+                nextBcb.unlock();
+            }
+        } finally {
+            if (!published) {
+                // Includes failed victim writes, page construction and reads.
+                bucket.lockExclusive();
+                try {
+                    nextBcb.lock();
                     try {
                         bucket.chain.remove(nextBcb);
-                        synchronized (freeFrames) {
-                            freeFrames[++nextAvailableFrame] = frameNo;
+                        nextBcb.setInvalid(true);
+                        if (frameNo >= 0) {
+                            synchronized (freeFrames) {
+                                freeFrames[++nextAvailableFrame] = frameNo;
+                            }
                         }
+                        nextBcb.signalIOCompleted();
                     } finally {
-                        bucket.unlockExclusive();
+                        nextBcb.unlock();
                     }
+                } finally {
+                    bucket.unlockExclusive();
                 }
             }
         }
-
-        assert nextBcb.getPageId().equals(bufferpool[frameNo].getPageId());
-        /*
-         * Read completed, at this point, we set the frameIndex,
-         * which indicates to other threads that the page is now ready.
-         */
-        nextBcb.lock();
-        try {
-            nextBcb.setFrameIndex(frameNo);
-            nextBcb.signalIOCompleted();
-            /*
-             * We are done, so return a BufferAccessControl wrapper.
-             */
-            return useBCB(pageId, latchMode, nextBcb);
-        } finally {
-            nextBcb.unlock();
-        }
     }
 
-    /**
-     * Check that the Buffer Manager is still valid.
-     */
     private void checkStatus() {
         if (stop) {
             exceptionHandler.errorThrow(this.getClass(),
                     "checkStatus", new BufferManagerException(
                             new MessageInstance(m_EM0005)));
-        }
-    }
-
-    /**
-     * Pause for a short while.
-     */
-    private void pause() {
-        //      Thread.yield();
-        try {
-            Thread.sleep(1, 0);
-        } catch (InterruptedException e) {
         }
     }
 
@@ -874,46 +832,20 @@ public final class BufferManagerImpl implements BufferManager {
      */
     private BufferAccessBlockImpl useBCB(PageId pageid, int latchMode,
             BufferControlBlock nextBcb) {
-        BufferAccessBlockImpl bab;
-
-        if (nextBcb.isNewBuffer()) {
-            /*
-             * Page has just been read, so we do not
-             * need to increment fix count. Reset
-             * this flag for next time.
-             */
-            nextBcb.setNewBuffer(false);
-        } else {
-            /*
-             * Increment fix count while holding the
-             * bucket lock.
-             */
-            nextBcb.incrementFixCount();
-        }
-
         assert nextBcb.getFrameIndex() != -1;
         assert nextBcb.getPageId().equals(pageid);
-        assert nextBcb.isInUse();
+        captureRecoveryLsn(nextBcb, latchMode);
+        BufferAccessBlockImpl handle = new BufferAccessBlockImpl(this, nextBcb,
+                bufferpool[nextBcb.getFrameIndex()]);
+        nextBcb.incrementFixCount();
+        return handle;
+    }
 
-        /*
-         * ISSUE: 17-Sep-05 We set the recoveryLsn
-         * if an update mode access is requested
-         * because we do not know whether the page
-         * will subsequently be latched exclusively
-         * or not.
-         */
-        if (latchMode == LATCH_EXCLUSIVE || latchMode == LATCH_UPDATE) {
-            if (nextBcb.getRecoveryLsn().isNull() && logMgr != null) {
-                nextBcb.setRecoveryLsn(logMgr.getMaxLsn());
-            }
+    // An update latch may be upgraded. Capture the log position before modification.
+    private void captureRecoveryLsn(BufferControlBlock bcb, int latchMode) {
+        if (latchMode != LATCH_SHARED && logMgr != null && bcb.getRecoveryLsn().isNull()) {
+            bcb.setRecoveryLsn(logMgr.getMaxLsn());
         }
-        /*
-         * Allocate a Buffer Access Block and
-         * initialize it
-         */
-        bab = new BufferAccessBlockImpl(this, nextBcb, bufferpool[nextBcb
-                .getFrameIndex()]);
-        return bab;
     }
 
     /**
@@ -992,12 +924,17 @@ public final class BufferManagerImpl implements BufferManager {
          * page latch.
          * Latch the page as requested.
          */
-        if (latchMode == LATCH_EXCLUSIVE) {
-            bab.latchExclusively();
-        } else if (latchMode == LATCH_UPDATE) {
-            bab.latchForUpdate();
-        } else {
-            bab.latchShared();
+        try {
+            if (latchMode == LATCH_EXCLUSIVE) {
+                bab.latchExclusively();
+            } else if (latchMode == LATCH_UPDATE) {
+                bab.latchForUpdate();
+            } else {
+                bab.latchShared();
+            }
+        } catch (RuntimeException | Error failure) {
+            unpin(nextBcb);
+            throw failure;
         }
 
         assert bab.bcb.getPageId().equals(bab.page.getPageId());
@@ -1043,7 +980,6 @@ public final class BufferManagerImpl implements BufferManager {
      * Algorithm:
      * <ol>
      * <li>Release page latch.</li>
-     * <li>Set dirty flag.</li>
      * <li>Decrement fix count.</li>
      * </ol>
      */
@@ -1054,23 +990,18 @@ public final class BufferManagerImpl implements BufferManager {
          */
         bab.unlatch();
 
-        BufferControlBlock bcb = bab.bcb;
+        unpin(bab.bcb);
+    }
+
+    private void unpin(BufferControlBlock bcb) {
         bcb.lock();
         try {
-            /*
-             * Note that if the page is being written out, we must not set the dirty
-             * flag. 
-             * TEST CASE: Test the situation where a page is unfixed while it
-             * is being written out.
-             * FIXME: The test for isBeingWritten() is probably redundant as the
-             * Buffer Writer will only steal pages with fixcount == 0.
-             */
-            if (bab.dirty && !bcb.isBeingWritten() && !bcb.isDirty()
-                    && bcb.isValid()) {
-                bcb.setDirty(true);
-                incrementDirtyBuffersCount();
-            }
             bcb.decrementFixCount();
+            // A clean page is absent from checkpoints. Do not reuse a sampled
+            // log position after all callers have released it without updates.
+            if (!bcb.isInUse() && !bcb.isDirty() && !bcb.getRecoveryLsn().isNull()) {
+                bcb.setRecoveryLsn(NO_RECOVERY_LSN);
+            }
         } finally {
             bcb.unlock();
         }
@@ -1106,15 +1037,26 @@ public final class BufferManagerImpl implements BufferManager {
      * recovery.
      */
     public void updateRecoveryLsns(DirtyPageInfo[] dirty_pages) {
-        for (BufferControlBlock bcb : lru) {
-            if (bcb.isDirty() && bcb.isValid()) {
-                for (DirtyPageInfo dp : dirty_pages) {
-                    if (dp.getPageId().equals(bcb.getPageId())) {
-                        bcb.setRecoveryLsn(dp.getRealRecoveryLsn());
-                        break;
+        // The scheduled writer may already be running during restart.
+        lruLatch.readLock().lock();
+        try {
+            for (BufferControlBlock bcb : lru) {
+                bcb.lock();
+                try {
+                    if (bcb.isDirty() && bcb.isValid()) {
+                        for (DirtyPageInfo dp : dirty_pages) {
+                            if (dp.getPageId().equals(bcb.getPageId())) {
+                                bcb.setRecoveryLsn(dp.getRealRecoveryLsn());
+                                break;
+                            }
+                        }
                     }
+                } finally {
+                    bcb.unlock();
                 }
             }
+        } finally {
+            lruLatch.readLock().unlock();
         }
     }
 
@@ -1123,28 +1065,21 @@ public final class BufferManagerImpl implements BufferManager {
      */
     public void invalidateContainer(int containerId) {
 
-        while (true) {
-            int writeWaits = 0;
+        BufferControlBlock pending;
+        do {
+            pending = null;
             lruLatch.readLock().lock();
             try {
                 for (BufferControlBlock bcb : lru) {
+                    if (bcb.getPageId().getContainerId() != containerId) {
+                        continue;
+                    }
                     bcb.lock();
                     try {
-                        if (bcb.isValid()
-                                && bcb.getPageId().getContainerId() == containerId) {
-                            bcb.setInvalid(true);
-                            if (log.isDebugEnabled()) {
-                                log.debug(this.getClass(),
-                                        "invalidateContainer",
-                                        "SIMPLEDBM-DEBUG: Invalidating page "
-                                                + bcb.getPageId()
-                                                + " for container "
-                                                + containerId);
-                            }
-                        }
-                        if (bcb.getPageId().getContainerId() == containerId
-                                && bcb.isBeingWritten()) {
-                            writeWaits++;
+                        bcb.setInvalid(true);
+                        clearDirty(bcb);
+                        if (bcb.isBeingWritten()) {
+                            pending = bcb;
                         }
                     } finally {
                         bcb.unlock();
@@ -1153,11 +1088,18 @@ public final class BufferManagerImpl implements BufferManager {
             } finally {
                 lruLatch.readLock().unlock();
             }
-            if (writeWaits == 0) {
-                break;
+            // Eviction needs the LRU write latch to complete.
+            if (pending != null) {
+                pending.lock();
+                try {
+                    while (pending.isBeingWritten()) {
+                        pending.awaitIOCompletion();
+                    }
+                } finally {
+                    pending.unlock();
+                }
             }
-            pause();
-        }
+        } while (pending != null);
     }
 
     void dumpBuffers(final PrintStream stream) {
@@ -1198,7 +1140,38 @@ public final class BufferManagerImpl implements BufferManager {
             logMgr.flush(lsn);
         }
         pageFactory.store(page);
-        decrementDirtyBuffersCount();
+    }
+
+    // Called with the control block locked, on successful write or invalidation.
+    private void clearDirty(BufferControlBlock bcb) {
+        if (bcb.isDirty()) {
+            bcb.setDirty(false);
+            bcb.setRecoveryLsn(NO_RECOVERY_LSN);
+            decrementDirtyBuffersCount();
+        }
+    }
+
+    private void writePage(BufferControlBlock bcb, boolean evicting) {
+        boolean written = false;
+        try {
+            flushUsingWriteAheadLogProtocol(bcb);
+            written = true;
+        } finally {
+            bcb.lock();
+            try {
+                if (written) {
+                    // A shared reader can prevent eviction after a successful write.
+                    clearDirty(bcb);
+                }
+                // Successful eviction retains the reservation until unlink or retry.
+                if (!written || !evicting) {
+                    bcb.setBeingWritten(false);
+                    bcb.signalIOCompleted();
+                }
+            } finally {
+                bcb.unlock();
+            }
+        }
     }
 
     /**
@@ -1232,28 +1205,10 @@ public final class BufferManagerImpl implements BufferManager {
         }
 
         if (doWrite) {
-            flushUsingWriteAheadLogProtocol(bcb);
-            bcb.lock();
-            try {
-                if (log.isTraceEnabled()) {
-                    log.trace(this.getClass(), "writeBuffers",
-                            "SIMPLEDBM-DEBUG: COMPLETED WRITING Page "
-                                    + bcb.getPageId());
-                }
-                bcb.setRecoveryLsn(new Lsn());
-                bcb.setDirty(false);
-                bcb.setBeingWritten(false);
-                bcb.signalIOCompleted();
-            } finally {
-                bcb.unlock();
-            }
+            writePage(bcb, false);
         }
     }
 
-    /**
-     * Writes dirty pages to disk. After each page is written, clients waiting
-     * for free frames are informed so that they can try again.
-     */
     public void writeBuffers() {
 
         /*
@@ -1347,24 +1302,10 @@ public final class BufferManagerImpl implements BufferManager {
          */
         private volatile boolean invalid = false;
 
-        /*
-         * 1-nov-07
-         * Found a race condition when a page is read in. The fixcount 
-         * was initialized to 0, which meant that after the page was read in,
-         * frameIndex set, and bucket unlocked, there was a period of time
-         * during which the page existed with fixcount = 0. This means the
-         * BufferWriter could evict the page from right under the feet of
-         * the fix() call. So we now initialize fixcount to 1. This means
-         * we have to be careful when incrementing fixcount so that we do
-         * not do it twice when the page has been just read. For this reason,
-         * we use a new flad newBuffer to track the status of the page.
-         */
-
         /**
-         * Maintains count of the number of fixes. A fixed page cannot be be the
-         * victim of the LRU replacement algorithm. A fixed page also cannot be
-         * written out by the Buffer Writer, however, a page may be fixed in
-         * shared mode after Buffer Writer has marked the page for writing.
+         * The loader owns the initial pin before publishing the frame.
+         * Cache hits take an additional pin. A shared reader can pin a page
+         * during writeback, so eviction rechecks this count before unlinking.
          */
         private volatile int fixcount = 1;
 
@@ -1373,7 +1314,7 @@ public final class BufferManagerImpl implements BufferManager {
          * contents of the page. Set when the page is latched exclusively for
          * the first time. This is reset when the page has been written out.
          */
-        private volatile Lsn recoveryLsn = new Lsn();
+        private volatile Lsn recoveryLsn = NO_RECOVERY_LSN;
 
         /**
          * Indicates that a write is in progress. This prevents any exclusive
@@ -1381,12 +1322,6 @@ public final class BufferManagerImpl implements BufferManager {
          * is set, the page may be fixed for read access.
          */
         private volatile boolean writeInProgress = false;
-
-        /**
-         * Indicates that the page has just been read in. This is used to
-         * determine whether to increment the fixcount or not.
-         */
-        private boolean newBuffer = true;
 
         /**
          * To protect access to this BCB.
@@ -1493,20 +1428,12 @@ public final class BufferManagerImpl implements BufferManager {
 
         final DirtyPageInfo getDirtyPageInfo() {
             if (isDirty() && isValid()) {
-                assert !recoveryLsn.isNull();
+                // Unlogged pages may have a null LSN.
                 DirtyPageInfo dp = new DirtyPageInfo(getPageId(),
                         getRecoveryLsn(), getRecoveryLsn());
                 return dp;
             }
             return null;
-        }
-
-        final void setNewBuffer(boolean newBuffer) {
-            this.newBuffer = newBuffer;
-        }
-
-        final boolean isNewBuffer() {
-            return newBuffer;
         }
 
         final void lock() {
@@ -1598,7 +1525,6 @@ public final class BufferManagerImpl implements BufferManager {
 
         final BufferManagerImpl bufMgr;
 
-        boolean dirty = false;
 
         int latchMode = 0;
 
@@ -1656,8 +1582,19 @@ public final class BufferManagerImpl implements BufferManager {
          */
         public void setDirty(Lsn lsn) {
             if (latchMode == BufferManagerImpl.LATCH_EXCLUSIVE) {
-                dirty = true;
-                page.setPageLsn(lsn);
+                bcb.lock();
+                try {
+                    page.setPageLsn(lsn);
+                    if (bcb.isValid() && !bcb.isDirty()) {
+                        if (bcb.getRecoveryLsn().isNull()) {
+                            bcb.setRecoveryLsn(lsn);
+                        }
+                        bcb.setDirty(true);
+                        bufMgr.incrementDirtyBuffersCount();
+                    }
+                } finally {
+                    bcb.unlock();
+                }
             } else {
                 bufMgr.exceptionHandler.errorThrow(this.getClass(),
                         "setDirty", new SimpleDBMException(new MessageInstance(
@@ -1708,10 +1645,8 @@ public final class BufferManagerImpl implements BufferManager {
     }
 
     /**
-     * Background Buffer Writer thread. This thread wakes up periodically or
-     * upon request, and writes out as many buffers as it can. It does not hold
-     * any latches while writing out pages, hence clients are not blocked while
-     * this thread is running.
+     * The scheduled writer holds its own monitor so shutdown can drain an
+     * active run. It holds no buffer pool latches during page I/O.
      * 
      * @author Dibyendu Majumdar
      * @since 21-Aug-2005
@@ -1724,7 +1659,7 @@ public final class BufferManagerImpl implements BufferManager {
             this.bufmgr = bufmgr;
         }
 
-        public final void run() {
+        public final synchronized void run() {
 
             if (bufmgr.stop) {
                 return;
