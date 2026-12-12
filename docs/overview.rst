@@ -107,9 +107,8 @@ of this language.
 Third party libraries
 ---------------------
 
-SimpleDBM has no run-time dependency on external libraries as it uses
-only out of the box Java 1.6 functionality. For test cases there is a
-dependency on JUnit.
+SimpleDBM uses the Java 8 standard library and has no external runtime
+dependencies. The Maven build uses JUnit 4.13.2 for tests.
 
 ===============
 Using SimpleDBM
@@ -189,66 +188,42 @@ Build Instructions
 Pre-requisites
 --------------
 
-SimpleDBM uses Maven_ for build management. You will need to obtain a
-copy of Maven 3. Install Maven and set up your PATH so that Maven can be
-executed by typing the following command.
+Use Maven_ 3.9 and a JDK. The project targets Java 8. A tested combination
+is Maven 3.9.9 with JDK 17. Run the commands below from the repository root.
+The first build needs access to Maven Central or a populated local cache.
 
-:: 
-  
-  mvn
+.. _Maven: https://maven.apache.org/
 
-.. _Maven: http://maven.apache.org.
+Clone the project with Git and import ``build/pom.xml`` as a multi-module
+Maven project in your IDE. This parent POM manages dependency versions,
+compiler settings and plugins for all eight modules.
 
-SimpleDBM development is being done using Eclipse. You can use any IDE
-of your choice, but you may need to find ways of converting the maven
-projects to the format recognized by your IDE.
-
-You will need a Git client in order to checkout the code for
-SimpleDBM. 
-
-SimpleDBM requires Java SE 1.6 or above. 
-
-Instructions for Eclipse
-------------------------
-The following instructions are for the simpledbm-rss project.
-However, the same instructions apply for the other projects.
-
-1. Use the Mercurial command line tools to create a local clone of the
-   SimpleDBM Repository::
-    
-    git clone https://github.com/dibyendumajumdar/simpledbm.git
-
-2. Import the SimpleDBM Maven projects into Eclipse. The parent pom file
-   is in the ``build`` folder. This is a multi-module pom file and will generate
-   sub projects below it.
-
-Maven commands 
+Maven commands
 --------------
-You can also compile, test and do other operations using maven commands.
-The following maven commands are commonly used.
 
-To run the test cases.
+Run the test suite, build the JARs, or install them in the local repository
+with one of these commands::
 
-::
+  mvn -f build/pom.xml test
+  mvn -f build/pom.xml package
+  mvn -f build/pom.xml install
 
-  cd build
-  mvn test
+To run the storage tests and build the required modules in the same reactor::
 
-To create the package and install it in the local repository.
+  mvn -f build/pom.xml -pl :simpledbm-rss -am "-Dtest=TestStorageContainer" "-Dsurefire.failIfNoSpecifiedTests=false" test
 
-::
-
-  mvn install
-
-Please visit the SimpleDBM project Wiki pages for additional platform
-specific instructions.
+The last property allows prerequisite modules such as ``simpledbm-common``
+to have no matching test class. It also allows a misspelled filter, so check
+the RSS test count in the output. Omit both ``-D`` options to run all tests
+in RSS and its prerequisites. Each RSS test class runs in a separate JVM.
 
 Building releases
 =================
 
-SimpleDBM releases are published to Maven Central. Please contribute your
-changes to SimpleDBM maintainer (admin@simpledbm.org) as releases can only 
-be performed by the maintainer.
+Normal builds require no signing key. The ``release`` profile attaches
+source and Javadoc JARs at ``package`` and signs artifacts at ``verify``.
+Maintainers with GPG configured can prepare signed artifacts locally with
+``mvn -f build/pom.xml -Prelease verify``. Publishing is a separate step.
 
 ============================
 Coding and Design Principles
