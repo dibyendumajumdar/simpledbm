@@ -32,6 +32,7 @@
 package org.simpledbm.rss.impl.pm;
 
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.Properties;
 
 import org.simpledbm.common.api.exception.ExceptionHandler;
@@ -150,10 +151,7 @@ public final class PageManagerImpl implements PageManager {
      * @see org.simpledbm.rss.api.pm.PageManager#getUsablePageSize()
      */
     public final int getUsablePageSize() {
-        /*
-         * The usable page size is somewhat less than the actual page size, because
-         * we use 4 bytes to store a checksum in the page.
-         */
+        // The checksum occupies the first eight bytes.
         return pageSize - TypeSize.LONG;
     }
 
@@ -203,9 +201,11 @@ public final class PageManagerImpl implements PageManager {
         return page;
     }
 
-    /* (non-Javadoc)
-     * @see org.simpledbm.rss.api.pm.PageFactory#retrieve(org.simpledbm.rss.api.pm.PageId)
-     */
+    private long pageOffset(PageId pageId) {
+        return (long) pageId.getPageNumber() * pageSize;
+    }
+
+    @Override
     public final Page retrieve(PageId pageId) {
         StorageContainer container = storageManager.getInstance(pageId
                 .getContainerId());
@@ -213,19 +213,19 @@ public final class PageManagerImpl implements PageManager {
             exceptionHandler.errorThrow(this.getClass(), "retrieve",
                     new PageException(new MessageInstance(m_EP0002, pageId)));
         }
-        long offset = pageId.getPageNumber() * pageSize;
+        long offset = pageOffset(pageId);
         byte[] data = new byte[pageSize];
-        int n = container.read(offset, data, 0, pageSize);
-        if (n != pageSize) {
-            exceptionHandler.errorThrow(this.getClass(), "retrieve",
-                    new PageReadException(new MessageInstance(m_EP0001, pageId,
-                            n, pageSize)));
+        int total = 0;
+        while (total < pageSize) {
+            int n = container.read(offset + total, data, total, pageSize - total);
+            if (n <= 0) {
+                exceptionHandler.errorThrow(this.getClass(), "retrieve",
+                        new PageReadException(new MessageInstance(m_EP0001, pageId,
+                                total, pageSize)));
+            }
+            total += n;
         }
-        /*
-         * The first 4 bytes of a page contains a checksum calculated over the
-         * rest of the page data. We need to validate that the checksum obtained
-         * from the page matches the calculated checksum of the page data.
-         */
+        // Verify the entire page body before looking up its page type.
         long checksumCalculated = ChecksumCalculator.compute(data,
                 TypeSize.LONG, pageSize - TypeSize.LONG);
         ByteBuffer bb = ByteBuffer.wrap(data);
@@ -239,39 +239,25 @@ public final class PageManagerImpl implements PageManager {
         return getInstance(pageId, bb);
     }
 
-    /* (non-Javadoc)
-     * @see org.simpledbm.rss.api.pm.PageFactory#store(org.simpledbm.rss.api.pm.Page)
-     */
+    @Override
     public final void store(Page page) {
         StorageContainer container = storageManager.getInstance(page
                 .getPageId().getContainerId());
         if (container == null) {
-            exceptionHandler.errorThrow(this.getClass(), "retrieve",
+            exceptionHandler.errorThrow(this.getClass(), "store",
                     new PageException(new MessageInstance(m_EP0003, page
                             .getPageId())));
         }
 
         byte[] data = new byte[pageSize];
         ByteBuffer bb = ByteBuffer.wrap(data);
-        bb.mark();
-        /*
-         * The first 4 bytes of a page contains a checksum calculated over the
-         * rest of the page data. 
-         * As we do not know the checksum yet, we insert a place holder.
-         */
-        bb.putLong(0);
+        bb.position(TypeSize.LONG);
         page.store(bb);
-        /*
-         * Calculate the checksum and store it in the first 4 bytes.
-         */
         long checksum = ChecksumCalculator.compute(data, TypeSize.LONG,
                 pageSize - TypeSize.LONG);
-        bb.reset();
-        bb.putLong(checksum);
-        /*
-         * Now we can persist the page.
-         */
-        long offset = page.getPageId().getPageNumber() * pageSize;
+        // A page serializer may change the mark, limit or byte order.
+        bb.clear().order(ByteOrder.BIG_ENDIAN).putLong(checksum);
+        long offset = pageOffset(page.getPageId());
         container.write(offset, data, 0, pageSize);
     }
 

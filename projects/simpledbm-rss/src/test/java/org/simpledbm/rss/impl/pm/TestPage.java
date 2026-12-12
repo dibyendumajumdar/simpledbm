@@ -32,7 +32,9 @@
 package org.simpledbm.rss.impl.pm;
 
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.Properties;
+import java.util.zip.Adler32;
 
 import junit.framework.Test;
 import junit.framework.TestSuite;
@@ -44,6 +46,7 @@ import org.simpledbm.rss.api.pm.Page;
 import org.simpledbm.rss.api.pm.PageFactory;
 import org.simpledbm.rss.api.pm.PageId;
 import org.simpledbm.rss.api.pm.PageManager;
+import org.simpledbm.rss.api.pm.PageReadException;
 import org.simpledbm.rss.api.st.StorageContainer;
 import org.simpledbm.rss.api.st.StorageContainerFactory;
 import org.simpledbm.rss.api.st.StorageManager;
@@ -182,12 +185,118 @@ public class TestPage extends BaseTestCase {
     }
 
 
+    public void testPageId() {
+        PageId id = new PageId(7, Integer.MAX_VALUE);
+        ByteBuffer bytes = ByteBuffer.allocate(8);
+        id.store(bytes);
+        assertEquals(7, bytes.getInt(0));
+        assertEquals(Integer.MAX_VALUE, bytes.getInt(4));
+        PageId copy = new PageId(bytes.flip());
+        assertEquals(id, copy);
+        assertEquals(id.hashCode(), copy.hashCode());
+        assertEquals(0, id.compareTo(copy));
+        assertTrue(id.compareTo(new PageId(8, 0)) < 0);
+        assertTrue(id.compareTo(new PageId(7, -1)) > 0);
+        assertTrue(new PageId().isNull());
+    }
+
+    // Keep one page at its actual byte offset, even beyond 4 GiB.
+    private static final class SinglePageContainer implements StorageContainer {
+        long offset;
+        byte[] data;
+        int chunk = Integer.MAX_VALUE;
+
+        public void write(long position, byte[] buffer, int start, int length) {
+            offset = position;
+            data = new byte[length];
+            System.arraycopy(buffer, start, data, 0, length);
+        }
+
+        public int read(long position, byte[] buffer, int start, int length) {
+            int index = Math.toIntExact(position - offset);
+            if (index == data.length) {
+                return -1;
+            }
+            int count = Math.min(chunk, Math.min(length, data.length - index));
+            System.arraycopy(data, index, buffer, start, count);
+            return count;
+        }
+
+        public String getName() { return "single-page"; }
+        public void flush() {}
+        public void lock() {}
+        public void unlock() {}
+        public void close() {}
+    }
+
+    public void testLargeOffsets() {
+        SinglePageContainer container = new SinglePageContainer();
+        storageManager.register(1, container);
+        for (int number : new int[] {262144, 524288, Integer.MAX_VALUE}) {
+            PageId id = new PageId(1, number);
+            Page page = pageManager.getInstance(TYPE_MYPAGE, id);
+            page.setPageLsn(new Lsn(1, number));
+            pageManager.store(page);
+            assertEquals(8192L * number, container.offset);
+            assertEquals(page.getPageLsn(), pageManager.retrieve(id).getPageLsn());
+        }
+    }
+
+    public void testPartialReads() {
+        SinglePageContainer container = new SinglePageContainer();
+        storageManager.register(1, container);
+        PageId id = new PageId(1, 3);
+        pageManager.store(pageManager.getInstance(TYPE_MYPAGE, id));
+        container.chunk = 137;
+        assertEquals(id, pageManager.retrieve(id).getPageId());
+    }
+
+    public void testInvalidPageImages() {
+        StorageContainer container = storageFactory.create("testfile.dat");
+        storageManager.register(1, container);
+        PageId id = new PageId(1, 0);
+        container.write(0, new byte[17], 0, 17);
+        assertReadError(id, 1);
+        pageManager.store(pageManager.getInstance(TYPE_MYPAGE, id));
+        container.write(pageManager.getPageSize() - 1, new byte[] {1}, 0, 1);
+        assertReadError(id, 4);
+    }
+
+    private void assertReadError(PageId id, int code) {
+        try {
+            pageManager.retrieve(id);
+            fail("Expected a page read error");
+        } catch (PageReadException e) {
+            assertEquals(code, e.getErrorCode());
+        }
+    }
+
+    public void testPageHeaderWithSerializerMark() {
+        SinglePageContainer container = new SinglePageContainer();
+        storageManager.register(1, container);
+        MyPage page = new MyPage(pageManager, TYPE_MYPAGE, new PageId(1, 0)) {
+            @Override
+            public void store(ByteBuffer bb) {
+                super.store(bb);
+                bb.mark();
+                bb.order(ByteOrder.LITTLE_ENDIAN);
+            }
+        };
+        page.setPageLsn(new Lsn(7, 123));
+        page.i = 456;
+        pageManager.store(page);
+        ByteBuffer bytes = ByteBuffer.wrap(container.data);
+        Adler32 checksum = new Adler32();
+        checksum.update(container.data, 8, container.data.length - 8);
+        assertEquals(checksum.getValue(), bytes.getLong());
+        assertEquals(TYPE_MYPAGE, bytes.getShort());
+        assertEquals(7, bytes.getInt());
+        assertEquals(123, bytes.getInt());
+        assertEquals(456, bytes.getInt());
+    }
+
     public static Test suite() {
-        TestSuite suite = new TestSuite();
-        suite.addTest(new TestPage("testCase1"));
-        suite.addTest(new TestPage("testCase2"));
-        suite.addTest(new TestPage("testCase3"));
-        return suite;
+        return new TestSuite(TestPage.class);
     }
 
 }

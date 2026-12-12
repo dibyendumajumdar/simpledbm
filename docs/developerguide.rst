@@ -1469,12 +1469,10 @@ By isolating the management of pages into the PageManager module,
 the rest of the system is protected. For example, the BufferManager module can work with
 different paging strategies by switching the PageManager module.
 
-Note that the PageManager module does not worry about the contents
-of the page, except for the very basic and common stuff that must be
-part of every page, such as a checksum, the page Id, page LSN, and 
-the page type. It is expected that other modules will extend the basic page type and
-implement additional features. The PageManager does provide the
-base class for all Page implementations.
+The PageManager identifies a page by its container ID and page number.
+These values determine where to read or write the page. The common
+on-disk header contains the checksum, page type and page LSN. Each
+subclass of Page defines the remaining contents.
 
 Interactions with other modules
 ===============================
@@ -1564,14 +1562,10 @@ necessary. This is made possible as follows:
 * Each Page type is given a typecode in the Object Registry. A PageFactory
   implementation is registered for each Page typecode.
 
-* The typecode is stored in the first two bytes (as a short 
-  integer) of the Page when the page is persisted. When reading 
-  a page, the first two bytes are inspected to determine the 
-  correct Page type to instantiate. Reading and writing various 
-  page types is managed by the PageFactory implementation.
-
-* The PageManager looks up the PageFactory implementation in the
-  ObjectRegistry, whenever it needs to persist or read pages.
+* The typecode occupies the two bytes immediately after the checksum.
+  The PageManager looks up the PageFactory in the ObjectRegistry when
+  creating or reading a page. When writing, it calls the page's own
+  store() method.
 
 * The Buffer Manager uses the PageManager to 
   generate new instances of Pages or to read/write specific 
@@ -1617,7 +1611,7 @@ ObjectRegistry as a Singleton::
 
   static final short TYPE_MYPAGE = 25000;
   ObjectRegistry objectRegistry = ...;
-  objectRegistry.registerSingleton(TYPE_MYPAGE, new MyPage.MyPageFactory(pageFactory));
+  objectRegistry.registerSingleton(TYPE_MYPAGE, new MyPageFactory(pageManager));
 
 Page Manager
 ------------
@@ -1658,23 +1652,36 @@ Registry. Following sample code shows how this may be done::
     // Assign it a container ID of 1
     storageManager.register(1, sc);
     // Register the Page Type
-    objectFactory.register("mypage", TYPE_MYPAGE, MyPage.class.getName());
+    objectRegistry.registerSingleton(TYPE_MYPAGE, new MyPageFactory(pageManager));
     // Create a new instance of the page
-    MyPage page = (MyPage) pageFactory.getInstance("mypage", new PageId(1,
-        0));
+    MyPage page = (MyPage) pageManager.getInstance(TYPE_MYPAGE, new PageId(1, 0));
     // Store the page in the container
-    pageFactory.store(page);
+    pageManager.store(page);
     // Retrieve the page from the container
-    page = (MyPage) pageFactory.retrieve(new PageId(1, 0));
+    page = (MyPage) pageManager.retrieve(new PageId(1, 0));
 
-Checksum
---------
-When a page is persisted, its checksum is stored in a field within
-the page. The checksum is recalculated when a page is read, and compared
-with the stored checksum. This allows SimpleDBM to detect page corruption.
+Page layout and checksum
+------------------------
+PageManagerImpl uses 8192-byte pages by default. Both reads and writes
+multiply the zero-based page number by the page size using 64-bit
+arithmetic. The caller must keep the page stable while it is being
+stored. For logged updates the Buffer Manager flushes the log through
+the page LSN before writing the page.
 
-At present, SimpleDBM will throw an exception when corruption is
-detected.
+The common fields use big-endian byte order. Offsets are relative to
+the start of the page.
+
+* Bytes 0 through 7 hold the Adler-32 checksum in an eight-byte field.
+  It covers all bytes from offset 8 to the end, including unused space.
+* Bytes 8 and 9 hold the page type.
+* Bytes 10 through 17 hold the LSN as two four-byte integers, the
+  logical log file index followed by the offset.
+* Page-specific data starts at offset 18.
+
+The manager fills in the checksum after the page has been serialized.
+On retrieval it continues after partial reads until the page is complete.
+An early end of input or a checksum mismatch raises PageReadException
+before the page factory is invoked.
 
 ==============
 Buffer Manager

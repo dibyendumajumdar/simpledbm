@@ -80,6 +80,8 @@ public interface PageManager {
      * prior to calling this method.
      * 
      * @param pageId ID of the Page to be retrieved
+     * @throws PageReadException if the page is incomplete or its checksum is invalid
+     * @throws PageException if the container is unavailable
      * @throws StorageException Thrown if there is an error while retrieving the
      *             Page
      */
@@ -88,9 +90,11 @@ public interface PageManager {
     /**
      * Saves the specified Page to the appropriate Storage Container. The
      * appropriate Storage Container must be open and registered with the
-     * Storage Manager.
+     * Storage Manager. The caller must keep the page stable during serialization
+     * and satisfy any write-ahead logging requirements before calling this method.
      * 
      * @param page Page to be saved
+     * @throws PageException if the container is unavailable
      * @throws StorageException Thrown if there is an error while writing the
      *             page.
      */

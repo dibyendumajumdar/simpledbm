@@ -20,7 +20,7 @@ then link it in the table and update its status as work progresses.
 | 1 | `st` | Storage containers, factory and manager. File I/O, durability, locking and resource ownership | [st.md](st.md) | First pass complete, follow-ups recorded |
 | 2 | `latch` | Latch compatibility, ownership, upgrades, downgrades and wakeups | [latch.md](latch.md) | First pass complete, follow-ups recorded |
 | 3 | `wal` | Trace callers and test the public contract for append, flush, reads and scans | [wal.md](wal.md) | First pass complete, risks recorded |
-| 4 | `pm` | Page identity, serialization, checksums and page I/O | `pm.md` | Pending |
+| 4 | `pm` | Page identity, serialization, checksums and page I/O | [pm.md](pm.md) | First pass complete, follow-ups recorded |
 | 5 | `sp` | Slotted pages. Slot reuse, compaction and free space accounting | `sp.md` | Pending |
 | 6 | `locking` | Lock compatibility, conversions, timeouts and deadlock detection | `locking.md` | Pending |
 | 7 | `bm` | Buffer pinning, eviction, dirty pages and write-ahead ordering | `bm.md` | Pending |
