@@ -38,8 +38,10 @@ import java.util.Iterator;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
 
 import org.simpledbm.common.api.exception.ExceptionHandler;
@@ -293,7 +295,7 @@ public final class LockManagerImpl implements LockManager {
     /**
      * Tracks the number of items in the hash table
      */
-    private volatile int count = 0;
+    private final AtomicInteger count = new AtomicInteger();
 
     /**
      * Upper limit of number of items that can be inserted into the hash table.
@@ -321,7 +323,7 @@ public final class LockManagerImpl implements LockManager {
     /**
      * List of lock event listeners.
      */
-    private final ArrayList<LockEventListener> lockEventListeners = new ArrayList<LockEventListener>();
+    private final CopyOnWriteArrayList<LockEventListener> lockEventListeners = new CopyOnWriteArrayList<>();
 
     /**
      * Map of waiting lock requesters, to aid deadlock detection. Keyed by lock
@@ -434,7 +436,6 @@ public final class LockManagerImpl implements LockManager {
         exceptionHandler = po.getExceptionHandler();
         globalLock = latchFactory.newReadWriteLatch();
         htsz = 0;
-        count = 0;
         N = primes[htsz];
         locktable = new LockBucket[N];
         for (int i = 0; i < N; i++) {
@@ -499,11 +500,14 @@ public final class LockManagerImpl implements LockManager {
             }
             for (int i = 0; i < N; i++) {
                 LockBucket bucket = locktable[i];
-                for (LockItem item = bucket.head; item != null; item = item.next) {
+                for (LockItem item = bucket.head; item != null; ) {
+                    // addLast rewrites both links in the old chain.
+                    LockItem next = item.next;
                     int h = (item.target.hashCode() & 0x7FFFFFFF)
                             % newHashTableSize;
                     LockBucket newBucket = newLockHashTable[h];
                     newBucket.addLast(item);
+                    item = next;
                 }
             }
             LockBucket[] oldLockHashTable = locktable;
@@ -556,7 +560,7 @@ public final class LockManagerImpl implements LockManager {
                 LockItem lockItem = b.findLock(lockable);
                 if (lockItem != null) {
                     LockRequest r = lockItem.find(owner);
-                    if (r != null) {
+                    if (r != null && r.count > 0) {
                         m = r.mode;
                     }
                 }
@@ -578,7 +582,7 @@ public final class LockManagerImpl implements LockManager {
     public final boolean acquire(Object owner, Object lockable, LockMode mode,
                                  LockDuration duration, int timeout) {
 
-        if (count > threshold) {
+        if (count.get() > threshold) {
             rehash();
         }
 
@@ -677,16 +681,22 @@ public final class LockManagerImpl implements LockManager {
             */
 
             b = h(lockable);
-            synchronized (b) {
-                if (r.status == LockRequestStatus.WAITING || r.status == LockRequestStatus.CONVERTING) {
-                    if (!timer.isExpired()) {
+            try {
+                synchronized (b) {
+                    if (r.isWaiting() && !timer.isExpired()) {
                         continue;
                     }
+                    waiters.remove(o);
+                    r.thread = null;
+                    status = handleWaitResult(b, l, r, converting, wakeupQ);
+                    if (converting && d == LockDuration.INSTANT_DURATION) {
+                        return LockStatus.GRANTABLE;
+                    }
                 }
-                waiters.remove(o);
-                status = handleWaitResult(b, l, r, converting, wakeupQ);
+            } finally {
+                // Timeout and deadlock cleanup may grant other requests before throwing.
+                wakeupThreads();
             }
-            wakeupThreads();
             break;
         }
         return status;
@@ -729,7 +739,7 @@ public final class LockManagerImpl implements LockManager {
             LockRequest r = new LockRequest(l, o, m, d, LockRequestStatus.GRANTED, (short) 1);
             l.addLast(r);
             b.addLast(l);
-            count++;
+            count.incrementAndGet();
             return LockStatus.GRANTED;
         }
         return LockStatus.GRANTABLE;
@@ -772,19 +782,17 @@ public final class LockManagerImpl implements LockManager {
             l.remove(r, b);
             if (l.head == null) {
                 b.remove(l);
-                count--;
+                count.decrementAndGet();
                 l = null;
             }
         } else {
             /* If converting, then restore old status */
             r.status = LockRequestStatus.GRANTED;
             r.convertMode = r.mode;
+            r.convertDuration = r.duration;
         }
-        if (status == LockStatus.DEADLOCK && l != null) {
-            /*
-            * If we have been chosen as a deadlock victim, then we need to grant the
-            * lock to the waiter who has won the deadlock.
-            */
+        if (l != null) {
+            // Removing a timed-out request can also unblock the queue.
             l.grantWaiters(wakeupQ);
         }
         if (status == LockStatus.TIMEOUT) {
@@ -952,7 +960,7 @@ public final class LockManagerImpl implements LockManager {
                 }
 
                 b.remove(l);
-                count--;
+                count.decrementAndGet();
                 return true;
             }
         } else /* if a == DOWNGRADE */ {
@@ -1010,8 +1018,7 @@ public final class LockManagerImpl implements LockManager {
                 synchronized (bucket) {
                     for (LockItem item = bucket.head; item != null; item = item.next) {
                         LockRequest lockRequest = item.find(owner);
-                        if (lockRequest != null
-                                && lockRequest.status == LockRequestStatus.GRANTED) {
+                        if (lockRequest != null && lockRequest.count > 0) {
                             if (mode == null || lockRequest.mode == mode) {
                                 locks.add(item.target);
                             }
@@ -1046,127 +1053,66 @@ public final class LockManagerImpl implements LockManager {
         }
     }
 
-    private boolean findDeadlockCycle(LockWaiter me) {
-        if (me.visited) {
+    private boolean findDeadlockCycle(LockWaiter waiter) {
+        LockRequest request = waiter.myLockRequest;
+        // A granted or denied request can still be registered until its thread resumes.
+        if (waiter.visited || !request.isWaiting()) {
             return false;
-        } else {
-            me.visited = true;
         }
-        LockWaiter him;
-
-        assert me.cycle == null;
-        assert me.myLockRequest.status == LockRequestStatus.WAITING
-                || me.myLockRequest.status == LockRequestStatus.CONVERTING;
-
-        if (me.myLockRequest.status == LockRequestStatus.CONVERTING) {
-            LockMode mode = me.myLockRequest.convertMode;
-
-            /*
-             * Look at everyone that holds the lock
-             */
-            for (LockRequest them = me.myLockRequest.lockItem.head; them != null; them = them.next) {
-                if (them.owner == me.myLockRequest.owner) {
+        waiter.visited = true;
+        waiter.onPath = true;
+        try {
+            boolean converting = request.status == LockRequestStatus.CONVERTING;
+            LockMode wanted = converting ? request.convertMode : request.mode;
+            for (LockRequest other = request.lockItem.head; other != null; other = other.next) {
+                if (other == request) {
+                    if (!converting) {
+                        break;
+                    }
                     continue;
                 }
-                if (them.status == LockRequestStatus.DENIED) {
+                if (other.status == LockRequestStatus.DENIED) {
                     continue;
                 }
-                if (them.status == LockRequestStatus.WAITING) {
+                // Conversions wait only for incompatible holders. New requests
+                // also queue behind earlier waiters and pending conversions.
+                if (converting && other.status == LockRequestStatus.WAITING) {
                     break;
                 }
-                boolean incompatible = !them.mode.isCompatible(mode);
-                if (incompatible) {
-                    him = waiters.get(them.owner);
-                    if (him == null) {
-                        return false;
-                    }
-                    me.cycle = him;
-                    if (him.cycle != null) {
-                        /*
-                         * Choose the victim:
-                         * Prefer the manual duration locker to be a victim
-                         */
-                        if (him.myLockRequest.duration == LockDuration.MANUAL_DURATION
-                                && me.myLockRequest.duration == LockDuration.COMMIT_DURATION) {
-                            /*
-                             * Swap him and me.
-                             */
-                            LockWaiter temp = me;
-                            me = him;
-                            him = temp;
-                        }
-                        log.warn(log.getClass(), "findDeadlockCycle",
-                                new MessageInstance(m_WC0011, me.myLockRequest,
-                                        him.myLockRequest,
-                                        me.myLockRequest.lockItem,
-                                        him.myLockRequest.lockItem).toString());
-
-                        me.myLockRequest.status = LockRequestStatus.DENIED;
-                        LockSupport.unpark(me.thread);
-                        return true;
-                    }
-                    boolean result = findDeadlockCycle(him);
-                    //me.cycle = null;
-                    if (result) {
-                        return result;
-                    }
-                }
-            }
-        } else if (me.myLockRequest.status == LockRequestStatus.WAITING) {
-            LockMode mode = me.myLockRequest.mode;
-
-            /*
-             * Look at everyone ahead of me in the queue
-             */
-            for (LockRequest them = me.myLockRequest.lockItem.head; them != null; them = them.next) {
-                if (them.owner == me.myLockRequest.owner) {
-                    break;
-                }
-                if (them.status == LockRequestStatus.DENIED) {
+                if (wanted.isCompatible(other.mode) && (converting || !other.isWaiting())) {
                     continue;
                 }
-                boolean incompatible = !them.mode.isCompatible(mode);
-                if (incompatible || them.status == LockRequestStatus.CONVERTING
-                        || them.status == LockRequestStatus.WAITING) {
-                    him = waiters.get(them.owner);
-                    if (him == null) {
-                        return false;
-                    }
-                    me.cycle = him;
-                    if (him.cycle != null) {
-                        /*
-                         * Choose the victim:
-                         * Prefer the manual duration locker to be a victim
-                         */
-                        if (him.myLockRequest.duration == LockDuration.MANUAL_DURATION
-                                && me.myLockRequest.duration == LockDuration.COMMIT_DURATION) {
-                            /*
-                             * Swap him and me.
-                             */
-                            LockWaiter temp = me;
-                            me = him;
-                            him = temp;
-                        }
-                        log.warn(log.getClass(), "findDeadlockCycle",
-                                new MessageInstance(m_WC0011, me.myLockRequest,
-                                        him.myLockRequest,
-                                        me.myLockRequest.lockItem,
-                                        him.myLockRequest.lockItem).toString());
-                        me.myLockRequest.status = LockRequestStatus.DENIED;
-                        LockSupport.unpark(me.thread);
-                        return true;
-                    }
-                    boolean result = findDeadlockCycle(him);
-                    //me.cycle = null;
-                    if (result) {
-                        return result;
-                    }
+                LockWaiter blocker = waiters.get(other.owner);
+                if (blocker == null) {
+                    // This edge ends here. Other holders may still form a cycle.
+                    continue;
+                }
+                if (blocker.onPath) {
+                    denyVictim(waiter, blocker);
+                    return true;
+                }
+                if (findDeadlockCycle(blocker)) {
+                    return true;
                 }
             }
+            return false;
+        } finally {
+            waiter.onPath = false;
         }
+    }
 
-        me.cycle = null;
-        return false;
+    private void denyVictim(LockWaiter waiter, LockWaiter blocker) {
+        if (blocker.myLockRequest.duration == LockDuration.MANUAL_DURATION
+                && waiter.myLockRequest.duration == LockDuration.COMMIT_DURATION) {
+            LockWaiter temp = waiter;
+            waiter = blocker;
+            blocker = temp;
+        }
+        log.warn(getClass(), "findDeadlockCycle",
+                new MessageInstance(m_WC0011, waiter.myLockRequest, blocker.myLockRequest,
+                        waiter.myLockRequest.lockItem, blocker.myLockRequest.lockItem).toString());
+        waiter.myLockRequest.status = LockRequestStatus.DENIED;
+        LockSupport.unpark(waiter.thread);
     }
 
     void detectDeadlocks() {
@@ -1190,7 +1136,6 @@ public final class LockManagerImpl implements LockManager {
             LockWaiter[] waiterArray = waiters.values().toArray(
                     new LockWaiter[0]);
             for (LockWaiter waiter : waiterArray) {
-                waiter.cycle = null;
                 waiter.visited = false;
             }
             for (LockWaiter waiter : waiterArray) {
@@ -1232,6 +1177,10 @@ public final class LockManagerImpl implements LockManager {
 
         LockRequest next;
         LockRequest prev;
+
+        boolean isWaiting() {
+            return status == LockRequestStatus.WAITING || status == LockRequestStatus.CONVERTING;
+        }
 
         LockRequest(LockItem l, Object o, LockMode m, LockDuration d, LockRequestStatus status, int ref_count) {
             lockItem = l;
@@ -1383,7 +1332,7 @@ public final class LockManagerImpl implements LockManager {
             for (LockRequest other = head; other != null; other = other.next) {
                 if (other == request)
                     continue;
-                else if (other.status == LockRequestStatus.WAITING)
+                else if (other.count == 0)
                     break;
                 else {
                     if (!mode.isCompatible(other.mode)) {
@@ -1576,7 +1525,8 @@ public final class LockManagerImpl implements LockManager {
             waiting = false;
             boolean converting = false;
             for (LockRequest r = head; r != null; r = r.next) {
-                if (r.status == LockRequestStatus.GRANTED) {
+                if (r.status == LockRequestStatus.GRANTED
+                        || (r.status == LockRequestStatus.DENIED && r.count > 0)) {
                     grantedMode = r.mode.maximumOf(grantedMode);
                 } else if (r.status == LockRequestStatus.CONVERTING) {
                     boolean can_grant = checkCompatible(r, r.convertMode);
@@ -1603,12 +1553,10 @@ public final class LockManagerImpl implements LockManager {
                             if (r.convertDuration == LockDuration.COMMIT_DURATION && r.duration == LockDuration.MANUAL_DURATION) {
                                 r.duration = LockDuration.COMMIT_DURATION;
                             }
-                            grantedMode = r.mode.maximumOf(grantedMode);
+                            r.count++;
                         }
-                        /*
-                       * Treat conversions as lock recursion.
-                       */
-                        r.count++;
+                        // An instant probe leaves the original mode and count intact.
+                        grantedMode = r.mode.maximumOf(grantedMode);
                         r.status = LockRequestStatus.GRANTED;
                         wakeupQ.add(r.thread);
                     } else {
@@ -1682,7 +1630,7 @@ public final class LockManagerImpl implements LockManager {
      */
     static final class LockWaiter {
         final LockRequest myLockRequest;
-        LockWaiter cycle;
+        boolean onPath;
         boolean visited = false;
         final Thread thread;
 

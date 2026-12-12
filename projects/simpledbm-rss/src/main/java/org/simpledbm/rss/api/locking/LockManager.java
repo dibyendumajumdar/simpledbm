@@ -34,21 +34,15 @@ package org.simpledbm.rss.api.locking;
 import org.simpledbm.common.api.locking.LockMode;
 
 /**
- * LockMgr is the primary interface of acquiring locks. Typical usage is shown
- * below:
- * <p>
- * 
- * <pre>
- * {
- *     &#064;code
- *     LockMgrFactory factory = new LockMgrFactoryImpl();
- *     Properties props = new Properties();
- *     LockMgr lockmgr = factory.create(props);
- *     LockHandle handle = lockmgr.acquire(transaction, row, LockMode.SHARED,
- *             LockDuration.MANUAL_DURATION, 60);
- *     handle.release(false);
+ * Acquires and releases locks on behalf of owners. For example:
+ * <pre>{@code
+ * lockmgr.acquire(transaction, row, LockMode.SHARED, LockDuration.MANUAL_DURATION, 60);
+ * try {
+ *     // Read the row.
+ * } finally {
+ *     lockmgr.release(transaction, row, false);
  * }
- * </pre>
+ * }</pre>
  * 
  * @author Dibyendu Majumdar
  * @since 26-July-2005
@@ -84,8 +78,8 @@ public interface LockManager {
      * The transaction that requested a lock is said to be the owner of the
      * lock. The owner parameter is intentionally an opaque type, to reduce
      * dependency between the Locking module and the Transaction module. Lock
-     * owner objects must implement the {@link Object#equals(Object) equals}
-     * method.
+     * owners must have stable, consistent equals and hashCode methods.
+     * The deadlock detector tracks one outstanding wait per owner.
      * <p>
      * The object being locked is also opaque to the Locking sub-system.
      * Lockable objects must implement the {@link Object#equals equals} and
@@ -115,7 +109,10 @@ public interface LockManager {
      * @param duration The duration for which the lock will be held.
      * @param timeout Either -1, 0, or &gt; 0 value indicating wait forever,
      *            nowait, wait specified number of seconds.
-     * @return A LockHandle that can be used to further manipulate the lock.
+     * @return true if granted or if an instant request became grantable
+     * @throws LockDeadlockException if this request was selected as a victim.
+     *         The caller remains responsible for releasing existing locks.
+     * @throws LockTimeoutException if the request timed out
      * @throws LockException Thrown if the lock could not be acquired.
      */
     boolean acquire(Object owner, Object lockable, LockMode mode,
@@ -145,7 +142,8 @@ public interface LockManager {
     boolean release(Object owner, Object lockable, boolean force);
 
     /**
-     * Searches for a specified lock, held by a specified owner.
+     * Returns the mode held by the owner. A pending conversion retains the
+     * original mode. A new request still waiting for its first grant holds none.
      * 
      * @param owner Owner of the lock, must implement equals() method.
      * @param lockable The object that is tested, must implement equals() and
@@ -156,7 +154,8 @@ public interface LockManager {
     LockMode findLock(Object owner, Object lockable);
 
     /**
-     * Searches for and returns all locks owned by specified owner.
+     * Returns locks held by the owner, including original grants during
+     * conversion. A null mode selects all held modes.
      * 
      * @param owner Owner of the lock, must implement equals() method.
      * @param mode The lock mode or null if all locks are required.

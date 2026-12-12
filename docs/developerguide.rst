@@ -1192,11 +1192,14 @@ Manager.
 
 ::
 
- LockMgrFactory factory = new LockMgrFactoryImpl();
  Properties props = new Properties();
- LockMgr lockmgr = factory.create(props);
+ LockMgrFactory factory = new LockManagerFactoryImpl(platform, props);
+ LockManager lockmgr = factory.create(latchFactory, props);
+ lockmgr.start();
 
-The only property that can be set is the Hash Table size.
+The factory reads ``lock.deadlock.detection.interval`` in seconds
+(default 15). Call ``shutdown()`` when clients have finished to cancel
+the detector task. The hash table grows automatically.
 
 Lockable objects
 ----------------
@@ -1210,19 +1213,20 @@ the system will malfunction, as the object will no longer respond to
 
 Lock Owners
 -----------
-Every lock must have an owner. The LockMgr interface allows any
-object to be lock owner; the only requirement is that the object
-must implement the ``equals()`` method.
+Every lock has an owner. Owners must provide stable, consistent
+``equals()`` and ``hashCode()`` methods. The deadlock detector tracks
+one outstanding wait per owner. The transaction manager serializes
+lock acquisition for each transaction.
 
 Lock Durations
 --------------
-Locks can be acquired for an ``INSTANT_DURATION`` or
-``MANUAL_DURATION``. Instant duration locks are not acquired in
-reality -- the caller is delayed until the lock becomes available.
-Manual duration locks are held until they are released. Such locks
-have a reference count attached to them. If the lock is acquired
-more than once, the reference count is incremented. The lock will
-not be released until the reference count becomes zero.
+* ``INSTANT_DURATION`` waits for compatibility. An instant conversion
+  leaves the owner's existing mode, duration and reference count intact.
+  That mode continues to block incompatible requests.
+* ``MANUAL_DURATION`` counts repeated acquisitions. Each ordinary release
+  decrements the count. The last release removes the grant.
+* ``COMMIT_DURATION`` requires a forced release, normally at transaction
+  end. A successful conversion can promote a manual grant to this duration.
 
 Typically, a Transaction will hold locks until the transaction ends.
 In some cases, SHARED locks may be released early, for example, in
@@ -1230,17 +1234,24 @@ the READ COMMITTED Isolation Level.
 
 Acquiring and releasing locks
 -----------------------------
-Locks can be acquired using the ``acquire()`` method provided by
-the LockMgr interface. The acquire method returns a Handle to the
-lock, which can be used subsequently to release the lock. Example::
+Use the same owner and lockable object for acquisition and release::
 
-    LockMgr lockmgr = new LockMgrImpl(71);
-    Object owner = new Integer(1);
-    Object lockname = new Integer(10);
-    LockHandle handle = lockmgr.acquire(owner, lockname,
-        LockMode.EXCLUSIVE, LockDuration.MANUAL_DURATION, -1);
-    // do some work
-    handle.release(false);
+    Object owner = new Object();
+    Object lockname = 10;
+    lockmgr.acquire(owner, lockname, LockMode.EXCLUSIVE,
+                    LockDuration.MANUAL_DURATION, -1);
+    try {
+        // Work under the lock.
+    } finally {
+        lockmgr.release(owner, lockname, false);
+    }
+
+An acquisition timeout of -1 waits indefinitely, zero requests an immediate
+decision and a positive value specifies seconds. If a request times out,
+the manager removes it or restores the original grant for a conversion.
+It then rechecks the queue and wakes eligible waiters before reporting
+``LockTimeoutException``. Both ``findLock()`` and ``getLocks()`` report
+the mode already held during conversion and exclude ungranted new requests.
 
 Algorithm
 ---------
@@ -1279,12 +1290,12 @@ Main Success Scenario
 .....................
 
 1) Allocate new request.
-2) Append lock request to queue with reference count of 1.
+2) Append lock request to queue with reference count of zero.
 3) Check for waiting requests.
 4) Check whether request is compatible with granted mode.
 5) There are no waiting requests and lock request is compatible with
    granted mode.
-6) Set lock's granted mode to maximum of this request and existing granted mode.
+6) Set the reference count to one and combine the granted modes.
 7) Success.
 
 Extensions
@@ -1430,6 +1441,8 @@ Data Structures of the Lock Manager
 The Lock Manager data structures are based upon the structures described in
 [JGRAY]_. A hash table is used to maintain a lookup table for finding lock
 objects. The buckets in the hash table point to linked lists of lock headers.
+During growth the manager moves every header, including its request queue,
+under the exclusive table latch. A waking waiter looks up the bucket again.
 Each lock header holds housekeeping information about a single lock. A chain of
 lock requests is attached to the lock header. Each request represents a lock 
 request by a client. At any point in time, a lock may have multiple requests
@@ -1443,11 +1456,15 @@ The data structure used by the Lock Manager is depicted below.
 Deadlock Detector
 -----------------
 
-The Lock Manager contains a simple Deadlock Detector implemented
-which is based upon algorithm described in [JGRAY]_. The deadlock
-detector runs in a background thread, periodically waking up to
-check for deadlocks. When a deadlock is detected, one of the transactions
-(chosen arbitrarily) is aborted.
+The detector periodically searches for cycles of waiting owners, following
+the algorithm in [JGRAY]_. A conversion waits for incompatible holders.
+A new request may also wait behind earlier requests and conversions. A
+holder with no pending request ends only that branch of the search.
+
+On finding a cycle, the detector denies a request and wakes its owner.
+The waiting call throws ``LockDeadlockException``. The caller must handle
+rollback and release any locks it already holds. The detector cannot
+perform transaction rollback itself.
 
 ============
 Page Manager
