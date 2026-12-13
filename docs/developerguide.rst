@@ -794,20 +794,18 @@ instance. These are specified using a Java Properties object.
 | ``log.buffer.size``               | Specifies the size of the log buffer                       |
 |                                   | in bytes. Default is 2 KB.                                 |
 +-----------------------------------+------------------------------------------------------------+
-| ``log.buffer.limit``              | Sets a limit on the maximum number of                      |
-|                                   | log buffers that can be allocated. Default is 10 *         |
-|                                   | log.group.files.                                           |
+| ``log.buffer.limit``              | Buffer count threshold for a foreground flush. The         |
+|                                   | factory default is 20, even if log.group.files changes.    |
+|                                   | The current writer can exceed this threshold.              |
 +-----------------------------------+------------------------------------------------------------+
-| ``log.flush.interval``            | Sets the interval (in seconds)                             |
-|                                   | between log flushes. Default is 6 seconds.                 |
+| ``log.flush.interval``            | Delay in seconds between background flushes. The           |
+|                                   | current factory default is 60,000 seconds. Set this        |
+|                                   | explicitly for a shorter interval.                         |
 +-----------------------------------+------------------------------------------------------------+
-| ``log.disableFlushRequests``      | Boolean value, if set, disables                            |
-|                                   | log flushes requested explicitly by the Buffer Manager     |
-|                                   | or Transaction Manager. Log flushes still occur during     |
-|                                   | checkpoints and log switches. By reducing the log flushes, |
-|                                   | performance is improved, but transactions may not be       |
-|                                   | durable. Only those transactions will survive a system     | 
-|                                   | crash that have all their log records on disk.             |
+| ``log.disableFlushRequests``      | Defaults to false. Setting this to true can bypass         |
+|                                   | explicit transaction and page flush requests. A data       |
+|                                   | page could reach disk before its log record. Leave         |
+|                                   | this false for recoverable operation.                      |
 +-----------------------------------+------------------------------------------------------------+
 
 Here is an example:
@@ -946,27 +944,25 @@ Shown below is an example of using the Log Scan facility:
 
 Checkpoint Records
 ------------------
-In transactional systems there is often a need to maintain special
-checkpoint records that contain a snapshot of the system at a point
-in time. Checkpoint records can be handled in the same way as normal
-log records, however, the Log Manager also maintains information
-about the most recent checkpoint record. Whenever a checkpoint
-record is written, the Log Manager should be informed about its LSN.
-This ensures that at the next flush, the Log Control files are
-updated.
+The transaction manager writes two consecutive logical records. The
+begin record lists active containers. The end record includes the
+transaction table and dirty pages. Recovery starts at the begin LSN
+and consumes both records before analysing subsequent work.
+
+The transaction manager registers the begin LSN and the earliest LSN
+needed for recovery, then requests a flush through the end record.
+In the following example, both records have already been appended.
 
 ::
 
-    CheckpointRecord checkpointRec = new CheckpointRecord();
-    Lsn checkpointLsn = log.insert(checkpointRec.getData(),
-            checkpointRec.getLength());
-    logmgr.setCheckpointLsn(checkpointLsn);
-    logmgr.flush(checkpointLsn);
+    log.setCheckpointLsn(beginLsn, oldestInterestingLsn);
+    log.flush(endLsn);
 
-The LSN of the last checkpoint record can be retrieved at any time
-using the getCheckpointLsn() method. Note that if the Checkpoint
-Record is too large and needs to be broken up into smaller records,
-then the checkpointLsn should be set to the first checkpoint record.
+The oldest interesting LSN takes account of the checkpoint begin,
+the first record of each live transaction and the recovery positions
+of dirty or potentially dirty pages. A pending checkpoint must not
+permit deletion of history needed by the previous durable checkpoint.
+The safety of this ordering during a log switch is under review.
 
 ============
 Lock Manager

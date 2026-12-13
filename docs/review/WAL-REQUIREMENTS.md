@@ -1,0 +1,245 @@
+# Write-ahead log requirements
+
+[RSS review plan](REVIEW-PLAN.md) | [WAL findings and design options](wal.md)
+
+Consolidated on 13 December 2026 against `de11cafb`. This is the proposed
+acceptance baseline for the Java implementation and a future native port.
+It describes what callers must be able to rely on. The current implementation
+still needs [fault tests](wal.md#risks-to-reproduce) to establish what it delivers.
+
+**The essential guarantee is a recoverable prefix of complete records.**
+A transaction can append quickly and request durability through a specific
+log sequence number (LSN). A page writer can rely on the same guarantee.
+After a crash, recovery must find every acknowledged record still needed
+for restart, in order, even across a file switch.
+
+## Scope and compatibility
+
+Keep the [LogManager API](../../projects/simpledbm-rss/src/main/java/org/simpledbm/rss/api/wal/LogManager.java),
+`LogFactory`, `LogReader`, `LogRecord`, page LSNs and existing database
+formats stable. The WAL owns framing, ordering, persistence and retention.
+The transaction manager owns the contents of records, transaction outcome,
+checkpoint contents, analysis, redo and undo.
+
+Local recovery must be self-contained. Support existing local groups,
+control files and reads of retained legacy archives. A fixed pool of online
+files and copying every full file are implementation choices. Optional
+long-term archive export, backup replay and remote replication need
+separate recovery objectives. None is a prerequisite for local commit.
+
+## Contract
+
+### R1. Identity and framing
+
+- An LSN identifies the start of one record. Compare the signed 32-bit
+  logical file index, then the signed 32-bit byte offset, by value.
+  `(0, 0)` denotes no record. Java `null` has specific reader semantics
+  below. Physical slot reuse must never alias an old LSN to new data.
+  Detect index, offset and size overflow before changing state.
+- Preserve the existing big-endian encoding. A version 1 file starts with
+  the seven bytes `SDBMWLF`, a four-byte version, a two-byte group ID
+  and a four-byte logical index. The first record starts at `(1, 17)`.
+- A record contains a four-byte total length, its eight-byte LSN, the
+  eight-byte physical predecessor LSN, payload, then an eight-byte field
+  containing Adler-32 over everything before the checksum in that record.
+  Zero payload denotes a physical end marker. Reject an empty user append
+  before publication since it cannot round-trip through these readers.
+  Check lengths, bounds, identity and checksum before accepting a record.
+- Support variable-length payloads. For the current single-buffer format
+  the payload limit is `min(bufferBytes, fileBytes - 17 - 28) - 28`.
+  Reserve 28 bytes for the end marker. With both sizes at 2,048 bytes the
+  largest payload is 1,975 bytes. The **disk** limit is independent of
+  buffer size. Reopening with smaller buffers must read existing valid
+  records or fail explicitly before modifying recovery state.
+
+See [Lsn](../../projects/simpledbm-rss/src/main/java/org/simpledbm/rss/api/wal/Lsn.java),
+[LogManagerImpl](../../projects/simpledbm-rss/src/main/java/org/simpledbm/rss/impl/wal/LogManagerImpl.java)
+and the [page review](pm.md). Distinguish the physical predecessor from
+the previous-transaction and undo-next LSNs in the opaque payload.
+
+### R2. Append and publication
+
+- `insert(data, length)` copies exactly the requested prefix. The caller
+  may reuse the array on return. Reject invalid ranges and unsupported
+  sizes before reserving space or moving the log position.
+- Concurrent successful appends have a single order and unique increasing
+  LSNs. Publish only complete records in that order. On return the record
+  is readable by LSN, including during rollback before the first flush.
+  Publication alone promises no persistence.
+- Keep normal append in memory. File allocation, disk I/O, archive work
+  and waiting for capacity must leave the append critical section free.
+  While space remains, a stalled force must allow other appends. Bound
+  memory use and apply backpressure when full. Never wait for a record
+  that cannot fit even in an empty pool.
+
+### R3. Flush and progress
+
+| Position | Meaning |
+| --- | --- |
+| Published, `getMaxLsn()` | Last complete logical record visible to readers. A reservation or next free byte is unsafe as a recovery start. |
+| Requested | Highest unsatisfied flush target. A later request must survive completion of an earlier batch. |
+| Durable, `getDurableLsn()` | Last complete record in the contiguous prefix recoverable from stable storage under the configured durability policy. |
+
+The durable position never exceeds the published position. Both advance
+monotonically during operation. Empty logs return the null LSN. Physical
+end markers must stay out of the logical stream.
+
+- `flush(target)` must wait until the **whole** target record and every
+  preceding record are durable. An already satisfied target succeeds
+  without regressing the durable position. `flush()` covers at least
+  the published prefix at invocation. In a quiescent log the two getters
+  then agree. A future or invalid target must never receive false success.
+- Allow a finite batch to satisfy multiple callers. For example, if A
+  and B are in the batch and C arrives during its force, wake waiters
+  for A and B on success. C waits until its own bytes are covered.
+  Continuous appends must not postpone an earlier request indefinitely.
+- Make progress on periodic deadlines, buffer pressure and explicit
+  requests. A caller can hold page latches or the transaction manager's
+  shared latch while waiting. The writer must finish without acquiring
+  those latches or waiting for the caller to free a buffer.
+- A completed write may still be volatile. Include required file contents,
+  headers, control state and file discovery metadata in the persistence
+  argument. On failure, preserve the last proven prefix and wake affected
+  waiters with errors. A failed request may have reached storage. Never
+  infer a transaction outcome solely from that error.
+
+### R4. Page and transaction ordering
+
+- A logged page change needs a WAL record before the in-memory change.
+  Before storing a page with a non-null LSN, ensure WAL durability through
+  that LSN. A failed barrier must prevent the store and leave the page
+  available for retry. Cover eviction, cleaning, shutdown and direct
+  format writes. Relaxing transaction acknowledgement cannot relax this
+  barrier.
+- Preserve the current transaction protocol. A logged commit normally
+  forces prepare and then end. Abort forces its abort record before
+  undo. Partial rollback requests a flush through the last transaction
+  record. Read-only transactions without pending actions avoid commit
+  logging. Group commit can share forces across transactions. Combining
+  one transaction's two barriers requires separate recovery evidence.
+- A structural record can stamp several pages. Any subset may reach
+  disk. Recovery must read the same record and redo each required page
+  independently. Container operations, completion records and virtual
+  page (0, 0) also require ordered replay.
+
+### R5. Reads and recovery
+
+`read(lsn)` must return the exact logical payload from memory, active
+files or retained history. Protect the transition between them. Returned
+data must remain valid after buffer reuse. Report missing, expired or
+corrupt requested records distinctly from normal end of scan.
+
+| Caller | Required sequence |
+| --- | --- |
+| Public readers | Start inclusively at a supplied LSN. A Java `null` start selects the beginning for forward scans and the current end for backward scans. Both cross files and hide end markers. `getNext()` returns `null` at normal exhaustion. |
+| Checkpoint and analysis | Start at the selected checkpoint begin. Read begin and end as the next two logical records, then continue with the same reader. |
+| Redo | Start a separate inclusive scan at the earlier required page or non-page LSN. This may precede the checkpoint. Non-page work alone can require redo. |
+| Restart undo | Read individual records by LSN across files. Follow transaction and compensation links, which can skip intervening records from other transactions. |
+| Live rollback | Read published records before they reach disk, even during a concurrent flush or switch. |
+
+Analysis and redo each capture a durable upper bound. Recovery checks
+that bound even if more records appear. A public scan need not impose a
+recovery snapshot on all callers. Both recovery paths close their readers
+in `finally`. Protect the history promised to an active reader until it
+advances or closes. Define the result for a default forward start after
+early history expires before changing that behaviour.
+
+### R6. Checkpoint publication and retention
+
+[TransactionManagerImpl](../../projects/simpledbm-rss/src/main/java/org/simpledbm/rss/impl/tx/TransactionManagerImpl.java)
+appends checkpoint begin B and end E, then calls
+`setCheckpointLsn(B, L)` followed by `flush(E)`. The setter supplies
+no end LSN. Keep the payload opaque and make the dependency on E
+explicit in the design. For example, the existing caller excludes other
+transaction log inserts while appending the pair, so the WAL could
+capture the published position at registration as a conservative target.
+
+1. Compute L as the minimum of B, each live transaction's first non-null
+   LSN and each relevant page's real recovery LSN. Include pinned pages
+   that may have logged a change before `setDirty`.
+2. Treat B and L as pending. A switch, background flush or cleaner must
+   not make an incomplete pair authoritative. Keep the previous checkpoint
+   and all records it needs recoverable.
+3. Make the complete pair durable, then reliably persist the control state
+   selecting B and L. A successful checkpoint flush covers both obligations,
+   including when another writer already forced E before registration.
+4. Only then allow cleanup using L. Keep the file containing L, all later
+   files and any earlier history still needed by readers. A crash during
+   publication must leave a complete selectable checkpoint and its history.
+   Never interpret a damaged existing database as a fresh empty log.
+
+The checkpoint getters must describe a consistent selection for
+recovery and cleanup. The current implementation exposes pending values
+immediately. Decide whether to stage them privately or maintain a
+separate durable selection for the cleaner. Test both a failed force
+and an interrupted control-file update.
+
+### R7. Switching, restart and shutdown
+
+A switch must preserve record order and identity across all required local
+copies. At every interruption point, restart must either recover a valid
+prefix covering acknowledged work or report an integrity or storage error.
+A stale header, preallocated file or gap in archived history must never be
+accepted as a continuation. Resume outstanding work needed for progress.
+A full disk or failed worker must produce bounded backpressure or an
+observable failure, without indefinitely stranding waiters.
+
+Distinguish a provably incomplete final append from corruption inside
+required history. Never convert arbitrary read failures into EOF or publish
+a shortened checkpoint on that basis. Repeat restart after recovery has
+itself written compensation records.
+
+Start WAL before recovery. On clean shutdown, keep it available through
+the final checkpoint and page writes. Stop accepting new work, drain the
+accepted prefix, resolve waiters, join workers and close storage in that
+order. Report failure if the drain cannot be confirmed. For the
+[native port](PORT-STRATEGY.md), specify buffer ownership through I/O,
+reader pins, file handle lifetime and cleanup on every failure path.
+
+## Acceptance tests
+
+Use the same observable outcomes for the existing log and any candidate.
+The existing [WAL tests](wal.md#first-pass-tests) check logical behaviour.
+The restart suites discard the cache after making the WAL durable.
+Neither proves the physical ordering of writes and forces.
+
+Start with a controllable [storage](st.md) implementation that distinguishes
+written bytes from forced bytes and records operation order per file.
+Model synchronous writes separately. Stop at named boundaries, discard
+volatile state **without calling clean shutdown**, reopen on the durable
+image, and repeat recovery. Compare against an independent list of
+acknowledged records. A complete unacknowledged suffix may survive.
+Use explicit events and bounded waits for concurrency tests. Include
+the default synchronous file mode and buffered `rw` with explicit force.
+Keep `noforce` out of durability claims unless the storage mode itself
+provides the required guarantees.
+
+| Test family | Required observation | Coverage to reuse or extend |
+| --- | --- | --- |
+| Framing and reads, R1–R2 | Mutate input after return. Check empty log, invalid ranges, exact fit, one byte over, marker in a separate buffer, reopen with smaller buffers, and both scan directions across several switches. | `TestWalContract`, `TestLsn`, `TestLogManager`, WAL-007 |
+| Concurrent force, R2–R3 | Pause before force, append another batch, fill the pool and fail or complete I/O. Only satisfied waiters succeed. Reopen after each successful barrier. | WAL-003, WAL-009 |
+| Page ordering, R3–R4 | Stall or fail a force before eviction, cleaning and direct formatting. No dependent page can reach durable storage first, including with explicit flush suppression configured. | [BM-001](bm.md), [PM](pm.md), [FSM](fsm.md), WAL-005, WAL-008 |
+| Transaction history, R4–R5 | Interleave transactions, rollback before force, switch between prepare and end, and restart during undo. Verify predecessor chains and deferred actions. Resolve prepare-only outcome in the transaction review. | [TX-002 and TX-003](tx.md), [container drop and ID reuse](fsm.md#container-recovery) |
+| Checkpoint, R5–R6 | Keep a long transaction and an older dirty page. Switch between B and E. Run cleanup before and after publication, including E already forced. Test pinned clean and dirty pages and redo with no dirty pages. | [BM-004 and BM-007](bm.md), [TX-001](tx.md), WAL-006 |
+| Partial writes, R4–R7 | Write selected siblings or maps, switch at allocation or link boundaries, and restart twice. Check keys, row bytes, slot reuse, allocation and compensation. | [B-tree restart](im.md#restart-coverage), [tuple restart](tuple.md#restart-coverage), [FSM extension](fsm.md) |
+| Switch and corruption, R5–R7 | Interrupt each header, control copy and archive transition. Restart with no free slot. Stall a reader across cleanup. Inject short reads, stale checksums, missing files and failure in one group. No silent truncation or reuse of required history. | WAL-001, WAL-002, WAL-004 |
+| Lifecycle, R2–R7 | Stop with queued flushes, blocked appenders and outstanding I/O. Verify a clean reopen or explicit failure, no stranded callers and no access after close. | `TestServer`, [buffer shutdown](bm.md), WAL-009 |
+
+## Decisions before implementation
+
+| Question | Recommended starting point | Evidence or decision needed |
+| --- | --- | --- |
+| How should files switch? | Compare the current circular pool with [stable logical files and background preparation](wal.md#candidate-design). | Measure switch latency, reserve exhaustion and disk use. Define how partially used legacy logs reopen before any layout change. |
+| Must one record span files? | Allow a single logical record to cross memory buffers first. Preserve the current disk framing initially. | Measure checkpoint, tuple and structural record sizes and wasted tails. Disk spanning needs a compatible format, fragment checksums, reverse traversal, retention and partial-tail recovery. |
+| Which copies are required? | Preserve configured local copies and fail a durability request if a required copy fails. | Specify degraded operation, control-copy selection, repair, supported storage modes and behaviour on disk exhaustion. |
+| Is relaxed commit needed? | Keep page and checkpoint barriers mandatory. Keep both transaction barriers until the prepare-only case is resolved. | Decide whether to reject unsafe settings or provide a separate explicit commit policy. Resolve the default interval discrepancy in WAL-009. |
+| Is historical export or replication needed? | Defer both. Keep required local history independent of optional consumers. | Specify backup horizon, lag budget, resynchronisation and whether a remote acknowledgement means receipt, force or apply. |
+| How long can readers retain files? | Protect active reads and recovery. | Define snapshot versus live scan behaviour, expired starts, abandoned readers, disk budgets and cancellation. |
+
+Before replacement, benchmark equivalent durability settings on the same
+storage. Measure append throughput and latency, commit latency including
+p99 and worst case during switches, records per force, forces per commit,
+bytes written, retained space and restart time. Include a stalled archive
+worker, tiny files and realistic workloads. Compare on-demand allocation
+with background preparation. Use the [port strategy](PORT-STRATEGY.md)
+to preserve fixtures and expected outcomes independently of Java.

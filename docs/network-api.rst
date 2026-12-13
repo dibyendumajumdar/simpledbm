@@ -281,11 +281,8 @@ properties file::
   log.buffer.size = 5242880
   log.buffer.limit = 4
   log.flush.interval = 30
-  log.disableFlushRequests = true
+  log.disableFlushRequests = false
   storage.basePath = testdata/DatabaseTests
-  storage.createMode = rw
-  storage.openMode = rw
-  storage.flushMode = noforce
   bufferpool.numbuffers = 1500
   bufferpool.writerSleepInterval = 60000
   transaction.ckpt.interval = 60000

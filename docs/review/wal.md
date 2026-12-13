@@ -1,6 +1,6 @@
 # Write-ahead log review
 
-[Review plan](REVIEW-PLAN.md) | Consumer review complete, redesign after `tuple`
+[Review plan](REVIEW-PLAN.md) | [Consolidated requirements](WAL-REQUIREMENTS.md) | 13 December 2026
 
 ## Boundary
 
@@ -13,17 +13,17 @@ representation, the record format and the public contracts during the review.
 
 ## What callers rely on
 
-These observations guide the remaining package reviews. The transaction
-protocol and the physical layout are separate decisions.
+The package reviews are complete through `tuple`. The following table
+connects caller behaviour to the remaining WAL checks.
 
-| Caller | Current behaviour | Check during package review |
+| Caller | Current behaviour | WAL integration check |
 | --- | --- | --- |
 | `Server` | Starts the log before buffers and transactions, shuts them down in reverse order and exposes `getLogManager()`. | Keep WAL available through final page writes. Drain background work before closing storage. |
 | `pm`, `sp` | `Page` stores an eight-byte LSN in the page header. Slotted pages inherit it. | Round-trip the LSN through page I/O and compare by value after reopening. |
 | `BufferManagerImpl` | An update or exclusive fix can capture `getMaxLsn()` before the page changes. A page write calls `flush(pageLsn)` first. | Return a complete published record for the recovery starting point. A failed force must prevent the page write. |
 | `TransactionManagerImpl` | `doLogInsert` serialises a record and assigns the returned LSN. `BaseLoggable` stores previous-transaction and undo-next LSNs separately from the WAL's physical predecessor. | Interleave two transactions across rollover and follow both undo chains, including compensation records. |
 | `FreeSpaceManagerImpl` | Logs page changes via transactions and container opens via `logNonTransactionRelatedOperation`. The constructor accepts a log manager but does not use it directly. | Replay container opens before operations that need those containers. |
-| `BTreeIndexManagerImpl` | A structural change such as a split can stamp several pages with one LSN. | Persist only a subset of the pages, restart and repeat redo. Check the LSN reference comparison in `undoDelete` with separately deserialised equal values. |
+| `BTreeIndexManagerImpl` | A structural change such as a split can stamp several pages with one LSN. | Persist only a subset of the pages, restart and repeat redo. Keep the [value comparison fix](im.md) and repeat the structural restart cases across file switches. |
 | `TupleManagerImpl` | Logs a redo-only map adjustment before the data page compensation record during undo. Scans recheck the slot after a lock wait even if the page LSN is unchanged. | Force rollover between the map adjustment and compensation append. Repeat the [tuple restart tests](tuple.md#restart-coverage) and verify payload, links and map entries. |
 | `DatabaseImpl` outside RSS | Table creation uses virtual page (0, 0) for logging. | Include table creation in integration tests. Avoid assuming every record corresponds to a distinct physical data page. |
 
@@ -42,106 +42,18 @@ must be able to finish without taking that latch exclusively.
 
 ## Requirements for the replacement
 
-### Buffered append and group commit
+[WAL-REQUIREMENTS.md](WAL-REQUIREMENTS.md) consolidates the contract,
+[acceptance tests](WAL-REQUIREMENTS.md#acceptance-tests) and
+[open decisions](WAL-REQUIREMENTS.md#decisions-before-implementation).
+This review retains the current implementation findings and design options.
 
-- Keep the normal append path in memory. Assign an LSN, copy the variable-length
-  record into WAL-owned storage and publish the complete record in order.
-  The caller may reuse its input array on return. File allocation, archive
-  work and disk waits must stay outside the append lock.
-- Wake the writer on buffer pressure, a periodic deadline or an explicit
-  flush request. Bound memory use. If the writer falls behind, wait for
-  sufficient free space without holding locks needed by the writer. The
-  current `insert` calls a full foreground flush when over the buffer limit.
-- Track the last completely published record, highest requested flush target
-  and last durable record separately. A record LSN names its start. Durability
-  through that LSN requires the entire record and all preceding records.
-- Let concurrent callers share a flush. Capture a finite batch, write and
-  force it, then advance the durable LSN and wake all satisfied waiters.
-  A request arriving during I/O must remain pending if the batch did not
-  cover it. Fail affected waiters on I/O error. Never report an unforced
-  record as durable. Test that appends can continue while a force is stalled
-  and buffer space remains.
-- `flush(lsn)` is also the buffer manager's write-ahead barrier before
-  `pageFactory.store(page)`. If relaxed commit is supported, keep it separate
-  from that barrier. The existing `log.disableFlushRequests` option can skip
-  both callers' requests when the anchor is clean. Test this explicitly.
-
-The [buffer review](bm.md) exercised failed flushes and stores with an
-instrumented log and page manager. If `flush(pageLsn)` throws, the page
-must remain dirty and no data write may start. A later write attempt must
-request the barrier again. BM-004 and BM-007 also affect retention. Include
-a pinned dirty page at checkpoint and a clean update fix followed by a much
-later modification in the rollover and restart tests. The buffer tests
-cannot establish physical durability or rule out WAL-005.
-
-### Recovery scans and direct reads
-
-Recovery is a primary consumer of the WAL. Preserve these access patterns in
-[TransactionManagerImpl](../../projects/simpledbm-rss/src/main/java/org/simpledbm/rss/impl/tx/TransactionManagerImpl.java).
-
-| Operation | Required behaviour |
-| --- | --- |
-| Checkpoint and analysis | Start a forward scan at the checkpoint LSN, inclusive. Read the begin and end records and continue with the same reader. |
-| Redo | Open a separate forward scan at the minimum recovery LSN of dirty pages. This can precede the checkpoint. |
-| Restart undo | Read individual records by LSN, following transaction and compensation links across segments. |
-| Normal rollback | Read records by LSN even if they are still buffered and have never been forced. |
-
-Analysis and redo each capture a durable upper bound. Honour that bound
-even if recovery appends new records. Keep backward scanning available
-through the public API. Restart undo does not use a sequential reverse scan.
-Both scan directions must hide physical end markers and cross segment
-boundaries without skipping or duplicating logical records.
-
-The checkpoint retention boundary accounts for the checkpoint begin record,
-dirty page recovery LSNs and the first LSN of each live transaction. Do not
-retire older segments on the strength of a pending checkpoint. The checkpoint
-end record and the control state selecting that checkpoint must be durable
-before the new boundary takes effect.
-
-The current readers have empty `close()` methods. Analysis and redo do not
-close them. Before introducing reader-owned buffers, file handles or segment
-pins, define the release protocol and update those callers to close readers
-on success and failure, including failures while reading the checkpoint.
-
-Test a long transaction and a dirty page that both predate a checkpoint.
-Force rollover between checkpoint begin and end, crash and restart. Verify
-that redo can start in the older segment, undo can reach the transaction's
-earlier records and a second restart produces the same logical state.
-
-### Record boundaries
-
-Today the encoded record must fit both one log buffer and one segment's
-usable space. The writer leaves an EOF marker and advances to the next
-segment if the remaining space is insufficient.
-
-Treat the two limits independently. First allow a record to occupy multiple
-memory buffers while preserving the existing disk format and one logical LSN.
-Specify how an append larger than the whole buffer pool is rejected or
-handled without waiting for space that can never become available. Measure
-unused segment tails and actual record sizes before deciding on disk spanning.
-If spanning is needed, specify continuation framing, checksums, backward
-scans, retention of the first fragment and recovery after a partial write.
-Test exact fits, one-byte overflow, rollover and interrupted writes.
-
-### Retention, archiving and replication
-
-Local recovery must work without an archive service or remote replica.
-Retain every segment needed by recovery and active readers. The current
-archive copy is part of normal slot reuse and historical reads. Its existence
-alone does not establish a requirement for long-term archival.
-
-| Capability | Purpose | Decision before implementation |
-| --- | --- | --- |
-| Local log groups | Multiple storage copies of active WAL | Which copies must be durable, and what happens if one fails? |
-| Archive | Preserve history beyond local retention, for example to replay from a backup | Which backup or recovery point sets the retention boundary? |
-| Asynchronous replica | Maintain a second copy without delaying normal commits for remote I/O | How much lag is acceptable, and how does a replica catch up after local deletion? |
-| Synchronous replica | Require a remote acknowledgement before reporting commit success | Must the remote copy be received, forced or applied? What happens during an outage? |
-
-For the first implementation, keep the local durability
-contract and existing log groups. Defer remote replication and optional
-archive export until the recovery objectives are defined. If a future
-consumer needs old WAL, track its progress separately from local durability
-and define a bounded retention or resynchronisation policy.
+Two assumptions from the first review changed during the transaction pass.
+[TX-002](tx.md#tx-002-non-page-redo) allows redo to start at the earlier
+of page and non-page work, including when there are no dirty pages.
+Analysis and redo now close their readers on success and failure.
+[TX-001](tx.md#tx-001-checkpoint-before-setdirty) also requires retention
+of an early recovery LSN for a page that is still pinned when the
+checkpoint captures it.
 
 ## Existing switch protocol
 
@@ -159,7 +71,9 @@ also makes flush progress depend on the archive worker when the pool fills.
 
 ## Risks to reproduce
 
-These are source inspection findings. No fault-injection tests have run yet.
+These are inspection findings and proposed tests. The consumer tests
+inject failures above the storage layer. They do not prove WAL persistence
+or establish the outcome of the crash scenarios below.
 
 | ID | Priority | Evidence and proposed test |
 | --- | --- | --- |
@@ -169,6 +83,9 @@ These are source inspection findings. No fault-injection tests have run yet.
 | WAL-004 | High | `scanToEof` treats every exception from `read` as end of log and writes the resulting anchor. Inject a read failure in a known durable record. Distinguish that error from an incomplete final append and verify that recovery does not silently shorten the log. |
 | WAL-005 | High | With `log.disableFlushRequests=true` and a clean anchor, dirty-page eviction can bypass the requested WAL force. Use a storage double to check whether a data page can reach persistent storage before its log record. |
 | WAL-006 | High | The transaction manager calls `setCheckpointLsn(begin, lowWaterMark)` before `flush(end)`. This updates the live anchor seen by the cleaner. A switch can also persist the anchor. Force rollover between begin and end, pause before forcing the end and run cleanup. Crash after the anchor write. Verify that restart can still select a complete checkpoint and read all required older records. |
+| WAL-007 | High | Zero-length payloads are encoded as file end markers. The disk reader also checks record length against the current buffer size. Append an empty payload followed by a normal record, then separately reopen a valid log with smaller buffers. Check both scan directions and ensure a configuration mismatch cannot silently shorten history. |
+| WAL-008 | High | FSM header, map and raw page format handlers call `pageFactory.store` directly. Trace normal creation and extension separately from restart. Check that the associated log record is durable before a page can persist, or demonstrate why an interrupted format is safe. |
+| WAL-009 | Medium | `LogFactoryImpl.LogMgrParms.setDefaults` supplies 60,000 to a scheduler using seconds, while the stored anchor field is 6. The factory also computes the default buffer count before parsing the group file count. Capture scheduler arguments and pool occupancy with defaults and overrides. Decide intended defaults before changing behaviour. |
 
 ## First-pass tests
 

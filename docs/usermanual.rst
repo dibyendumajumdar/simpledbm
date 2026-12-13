@@ -117,20 +117,18 @@ Server Options
 | ``log.buffer.size``                 | Specifies the size of the log buffer                       |
 |                                     | in bytes. Default is 2 KB.                                 |
 +-------------------------------------+------------------------------------------------------------+
-| ``log.buffer.limit``                | Sets a limit on the maximum number of                      |
-|                                     | log buffers that can be allocated. Default is 10 *         |
-|                                     | log.group.files.                                           |
+| ``log.buffer.limit``                | Buffer count threshold for a foreground flush. The         |
+|                                     | factory default is 20, even if log.group.files changes.    |
+|                                     | The current writer can exceed this threshold.              |
 +-------------------------------------+------------------------------------------------------------+
-| ``log.flush.interval``              | Sets the interval (in seconds)                             |
-|                                     | between log flushes. Default is 6 seconds.                 |
+| ``log.flush.interval``              | Delay in seconds between background flushes. The           |
+|                                     | current factory default is 60,000 seconds. Set this        |
+|                                     | explicitly for a shorter interval.                         |
 +-------------------------------------+------------------------------------------------------------+
-| ``log.disableFlushRequests``        | Boolean value, if set, disables                            |
-|                                     | log flushes requested explicitly by the Buffer Manager     |
-|                                     | or Transaction Manager. Log flushes still occur during     |
-|                                     | checkpoints and log switches. By reducing the log flushes, |
-|                                     | performance is improved, but transactions may not be       |
-|                                     | durable. Only those transactions will survive a system     | 
-|                                     | crash that have all their log records on disk.             |
+| ``log.disableFlushRequests``        | Defaults to false. Setting this to true can bypass         |
+|                                     | explicit transaction and page flush requests. A data       |
+|                                     | page could reach disk before its log record. Leave         |
+|                                     | this false for recoverable operation.                      |
 +-------------------------------------+------------------------------------------------------------+
 | ``storage.basePath``                | Defines the base location of the                           |
 |                                     | SimpleDBM database. All files and directories are created  |

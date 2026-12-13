@@ -110,10 +110,7 @@ as shown below: ::
   properties.setProperty("log.buffer.size", "5242880");
   properties.setProperty("log.buffer.limit", "4");
   properties.setProperty("log.flush.interval", "30");
-  properties.setProperty("log.disableFlushRequests", "true");
-  properties.setProperty("storage.createMode", "rw");
-  properties.setProperty("storage.openMode", "rw");
-  properties.setProperty("storage.flushMode", "noforce");
+  properties.setProperty("log.disableFlushRequests", "false");
   properties.setProperty("bufferpool.numbuffers", "1500");
   properties.setProperty("bufferpool.writerSleepInterval", "60000");
   properties.setProperty("transaction.ckpt.interval", "60000");
@@ -163,20 +160,18 @@ Server Options
 | ``log.buffer.size``                 | Specifies the size of the log buffer                       |
 |                                     | in bytes. Default is 2 KB.                                 |
 +-------------------------------------+------------------------------------------------------------+
-| ``log.buffer.limit``                | Sets a limit on the maximum number of                      |
-|                                     | log buffers that can be allocated. Default is 10 *         |
-|                                     | log.group.files.                                           |
+| ``log.buffer.limit``                | Buffer count threshold for a foreground flush. The         |
+|                                     | factory default is 20, even if log.group.files changes.    |
+|                                     | The current writer can exceed this threshold.              |
 +-------------------------------------+------------------------------------------------------------+
-| ``log.flush.interval``              | Sets the interval (in seconds)                             |
-|                                     | between log flushes. Default is 6 seconds.                 |
+| ``log.flush.interval``              | Delay in seconds between background flushes. The           |
+|                                     | current factory default is 60,000 seconds. Set this        |
+|                                     | explicitly for a shorter interval.                         |
 +-------------------------------------+------------------------------------------------------------+
-| ``log.disableFlushRequests``        | Boolean value, if set, disables                            |
-|                                     | log flushes requested explicitly by the Buffer Manager     |
-|                                     | or Transaction Manager. Log flushes still occur during     |
-|                                     | checkpoints and log switches. By reducing the log flushes, |
-|                                     | performance is improved, but transactions may not be       |
-|                                     | durable. Only those transactions will survive a system     | 
-|                                     | crash that have all their log records on disk.             |
+| ``log.disableFlushRequests``        | Defaults to false. Setting this to true can bypass         |
+|                                     | explicit transaction and page flush requests. A data       |
+|                                     | page could reach disk before its log record. Leave         |
+|                                     | this false for recoverable operation.                      |
 +-------------------------------------+------------------------------------------------------------+
 | ``storage.basePath``                | Defines the base location of the                           |
 |                                     | SimpleDBM database. All files and directories are created  |
@@ -241,10 +236,7 @@ Here is a code snippet that shows how this is done: ::
   properties.setProperty("log.buffer.size", "5242880");
   properties.setProperty("log.buffer.limit", "4");
   properties.setProperty("log.flush.interval", "30");
-  properties.setProperty("log.disableFlushRequests", "true");
-  properties.setProperty("storage.createMode", "rw");
-  properties.setProperty("storage.openMode", "rw");
-  properties.setProperty("storage.flushMode", "noforce");
+  properties.setProperty("log.disableFlushRequests", "false");
   properties.setProperty("bufferpool.numbuffers", "1500");
   properties.setProperty("bufferpool.writerSleepInterval", "60000");
   properties.setProperty("transaction.ckpt.interval", "60000");
@@ -282,14 +274,10 @@ Some of the server options impact the performance or recoverability
 of SimpleDBM. These are discussed below.
 
 log.disableFlushRequests
-  Normally, the write ahead log is flushed to disk every time a transaction
-  commits, or there is a log switch, or a checkpoint is taken. By setting this
-  option to true, SimpleDBM can be configured to avoid flushing the log at 
-  transaction commits. The log will still be flushed for other events such as
-  log switches or checkpoints. This option improves the performance of SimpleDBM,
-  but will have a negative impact on recovery of transactions since the last checkpoint.
-  Due to deferred log flush, some transaction log records may not be persisted
-  to disk; this will result in such transactions being aborted during restart.
+  Leave this setting false for recoverable operation. The buffer manager
+  and transaction manager both use the same flush request. Suppressing
+  it can lose acknowledged commits and allow a data page to reach disk
+  before the log records needed to recover that page.
 
 storage.openMode
   This is set to a ``mode`` supported by the standard Java ``RandomAccessFile``. 
