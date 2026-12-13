@@ -1172,7 +1172,7 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
              * approach and retraverse the tree if the page has been updated since it was 
              * originally modified. 
              */
-            if ((p.getPageLsn() == deleteOp.getLsn() || (!node.isDeallocated()
+            if ((p.getPageLsn().equals(deleteOp.getLsn()) || (!node.isDeallocated()
                     && node.isLeaf() && node.covers(deleteOp.getItem())))
                     && node.canAccomodate(deleteOp.getItem())) {
                 /*
@@ -3288,7 +3288,7 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
          */
         public final void insert(Transaction trx, IndexKey key,
                 Location location) {
-            if (key.equals(indexItemFactory.getMaxIndexKey(containerId))) {
+            if (key.compareTo(indexItemFactory.getMaxIndexKey(containerId)) == 0) {
                 po.getExceptionHandler().errorThrow(getClass(),
                         "insert",
                         new IndexException(new MessageInstance(m_EB0013)));
@@ -3337,8 +3337,9 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
                 assert node.getHighKey().compareTo(bcursor.searchKey) >= 0;
 
                 SearchResult sr = node.search(bcursor.searchKey);
-                if (!sr.exactMatch) {
-                    // key not found?? something is wrong
+                // Unique lookup compares keys only. The caller's exclusive
+                // location lock must protect the row that will be removed.
+                if (!sr.exactMatch || !sr.item.getLocation().equals(location)) {
                     po.getExceptionHandler().unexpectedErrorThrow(
                             getClass(),
                             "doDelete",
@@ -3374,7 +3375,9 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
                         BTreeIndexManagerImpl.TYPE_DELETE_OPERATION,
                         btreeMgr.objectFactory, keyFactoryType,
                         locationFactoryType, true, isUnique());
-                deleteOp.setItem(bcursor.searchKey);
+                // Preserve the stored key for undo even if the lookup key
+                // compares equal but has a different encoding.
+                deleteOp.setItem(sr.item);
 
                 try {
                     Lsn lsn = trx.logInsert(bcursor.getP().getPage(), deleteOp);
@@ -3398,7 +3401,7 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
          */
         public final void delete(Transaction trx, IndexKey key,
                 Location location) {
-            if (key.equals(indexItemFactory.getMaxIndexKey(containerId))) {
+            if (key.compareTo(indexItemFactory.getMaxIndexKey(containerId)) == 0) {
                 po.getExceptionHandler().errorThrow(getClass(),
                         "delete",
                         new IndexException(new MessageInstance(m_EB0013)));
@@ -5190,9 +5193,14 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
         }
 
         /**
-         * Determines if the specified key "bound" to this page.
+         * Checks whether the stored entries bound the supplied item.
+         * A leaf's extra high key is outside this range test.
          */
         public final boolean covers(IndexItem v) {
+            // An empty root leaf has only the header and the high key.
+            if (getKeyCount() == 0) {
+                return false;
+            }
             IndexItem first = getItem(FIRST_KEY_POS);
             IndexItem last = getItem(getKeyCount());
             return first.compareTo(v) <= 0 && last.compareTo(v) >= 0;
@@ -6898,6 +6906,9 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
      * location, if the index is non-unique.
      * <p>
      * In leaf pages, an item contains a key and a location.
+     * Ordering and equality ignore the child pointer and page kind.
+     * Unique items compare by key, non-unique items by key and location.
+     * For the same key, the two uniqueness modes form distinct groups.
      * 
      * @author Dibyendu Majumdar
      * @since 18-Sep-2005
@@ -6987,11 +6998,13 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
         public final int compareTo(
                 org.simpledbm.rss.impl.im.btree.BTreeIndexManagerImpl.IndexItem o) {
             int comp = key.compareTo(o.key);
-            //            if (comp == 0 && isLocationRequired() && o.isLocationRequired()) {                
-            if (comp == 0 && !isUnique() && !o.isUnique()) {
-                return location.compareTo(o.location);
+            if (comp != 0) {
+                return comp;
             }
-            return comp;
+            if (isUnique != o.isUnique) {
+                return Boolean.compare(isUnique, o.isUnique);
+            }
+            return isUnique ? 0 : location.compareTo(o.location);
         }
 
         public final int compareToIgnoreLocation(
@@ -7033,15 +7046,10 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
 
         @Override
         public int hashCode() {
-            final int PRIME = 31;
-            int result = 1;
-            result = PRIME * result + childPageNumber;
-            result = PRIME * result + (isLeaf ? 1231 : 1237);
-            result = PRIME * result + (isUnique ? 1231 : 1237);
-            result = PRIME * result + ((key == null) ? 0 : key.hashCode());
-            result = PRIME * result
-                    + ((location == null) ? 0 : location.hashCode());
-            return result;
+            // IndexKey promises ordering only. Independently decoded equal
+            // keys can have identity hashes. Only non-unique items have a
+            // location that participates in equality.
+            return isUnique ? 0 : location.hashCode();
         }
 
         @Override

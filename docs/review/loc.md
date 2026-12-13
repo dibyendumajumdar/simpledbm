@@ -72,6 +72,6 @@ the negative sentinel after non-negative IDs.
 Two unique leaf `IndexItem` instances with the same key and different
 tuple slots compared equal but had different hash codes in a direct
 check. `IndexItem.equals` uses comparison, which ignores the location
-for unique keys. Its hash includes location, child page and flags.
-Check the equality and hashing rules across leaf and internal items
-in `im`. This is distinct from the tuple ID's own value equality.
+for unique keys. The old hash included location, child page and flags.
+The [index review](im.md) resolved this for leaf and internal items.
+The tuple ID's own value equality is unchanged.

@@ -3156,6 +3156,10 @@ the same as the last key [itemN] in the page. Operations that change the
 highkey in leaf pages are Split, Merge and Redistribute. All keys in the
 page are guaranteed to be <= highkey.
 
+The header counts the extra high key. On a leaf, ``BTreeNode.getKeyCount()``
+subtracts one to give the number of data entries. An empty root leaf
+has just the header and the high key. Neither slot contains a data entry.
+
 Index Nodes
 -----------
  
@@ -3171,9 +3175,10 @@ The last key is also the highkey.
 Note that the rightmost index page at any level has a special
 key as the highkey - this key has a value of INFINITY. 
 
-Each item in an index key contains a pointer to a child page.
-The child page contains keys that are <=
-than the item key. 
+Each internal item contains a child page number followed by an inclusive
+upper bound. Search chooses the first bound greater than or equal to the
+search item. The final bound also serves as the page high key and counts
+as a routing entry.
 
 Limits
 ------
@@ -3193,6 +3198,15 @@ supports both unique and non-unique indexes. In non-unique indexes, a
 key/location pair is always the unit of comparison, whereas in unique 
 indexes, only key values are used. There are some differences in how 
 locking is handled for a unique index versus a non-unique index.
+
+Both kinds of leaf entry store the row location. Internal entries store
+a location only in non-unique indexes, where it breaks ties between keys.
+Even in a unique index, a delete must supply the stored row location.
+This ensures that the caller's exclusive row lock protects the row being
+removed. Undo restores the entry recorded from the leaf.
+
+The tree reserves the logical maximum key for INFINITY. Insert and delete
+reject any key that compares equal to this value under the index ordering.
 
 Handling of storage map
 -----------------------

@@ -3612,7 +3612,6 @@ public class TestBTreeManager extends BaseTestCase {
      * Test search operations within a node
      */
     public void testNodeSearch() {
-        compressKeys = true;
         Properties p = new Properties();
         p.setProperty("logging.properties.file",
                 "classpath:simpledbm.logging.properties");
@@ -3637,24 +3636,29 @@ public class TestBTreeManager extends BaseTestCase {
         SlottedPageImpl page = (SlottedPageImpl) pageFactory.getInstance(spmgr
                 .getPageType(), new PageId());
         page.latchExclusive();
-        BTreeIndexManagerImpl.BTreeNode.formatPage(page, TYPE_STRINGKEYFACTORY,
-                TYPE_ROWLOCATIONFACTORY, false, indexHelper.isUnique(), 0);
-        BTreeNode node = new BTreeNode(po, indexHelper, page);
-        for (int i = 1; i < 145; i++) {
-            node.insert(i, generateKey(indexHelper,
-                    "SimpleDBM needs to be totally bug free" + i, i, i, false));
+        try {
+            BTreeNode.formatPage(page, TYPE_STRINGKEYFACTORY,
+                    TYPE_ROWLOCATIONFACTORY, false, indexHelper.isUnique(), 0);
+            BTreeNode node = new BTreeNode(po, indexHelper, page);
+            // Equal keys with locations 2, 4 and 6 form ordered child links.
+            for (int i = 1; i <= 3; i++) {
+                node.insert(i, generateKey(indexHelper, "a", i * 2, i + 10, false));
+            }
+            node.header.keyCount = 3;
+            node.updateHeader();
+            for (int loc = 1; loc <= 6; loc++) {
+                IndexItem key = generateKey(indexHelper, "a", loc, -1, true);
+                SearchResult sr = node.search(key);
+                int expected = (loc + 1) / 2;
+                assertEquals(expected, sr.k);
+                assertEquals(loc % 2 == 0, sr.exactMatch);
+                assertEquals(expected + 10, node.findChildPage(key));
+            }
+            assertEquals(SearchResult.KEY_OUT_OF_BOUNDS,
+                    node.search(generateKey(indexHelper, "a", 7, -1, true)).k);
+        } finally {
+            page.unlatchExclusive();
         }
-        node.header.keyCount = 144;
-        node.updateHeader();
-        // System.out.println(page);
-        IndexItem key = generateKey(indexHelper, "012345678901234", 0, 0, true);
-        SearchResult sr = node.search(key);
-        assertEquals(1, sr.k);
-        key = generateKey(indexHelper, "ZZZZ", 0, 0, true);
-        sr = node.search(key);
-        assertEquals(SearchResult.KEY_OUT_OF_BOUNDS, sr.k);
-        page.unlatchExclusive();
-        compressKeys = false;
     }
 
     void doKeyInsert(boolean testUnique, boolean commit, String k, String loc)
@@ -3781,6 +3785,8 @@ public class TestBTreeManager extends BaseTestCase {
 
     public static Test suite() {
         TestSuite suite = new TestSuite();
+        suite.addTest(new TestBTreeManager("testNodeSearch"));
+        suite.addTest(new TestBTreeManager("testSearchIssue64"));
         suite.addTest(new TestBTreeManager("testPageSplitLeafUnique"));
         suite.addTest(new TestBTreeManager("testPageSplitNonLeafUnique2"));
         suite.addTest(new TestBTreeManager("testPageSplitLeafUnique2"));
@@ -3844,6 +3850,10 @@ public class TestBTreeManager extends BaseTestCase {
         final TraceBuffer tracer;
 
         public BTreeDB(Platform platform, boolean create) throws Exception {
+            this(platform, create, "testdata/TestBTreeManager");
+        }
+
+        BTreeDB(Platform platform, boolean create, String basePath) throws Exception {
 
             Properties properties = new Properties();
             properties.setProperty("log.ctl.1", "ctl.a");
@@ -3872,8 +3882,7 @@ public class TestBTreeManager extends BaseTestCase {
             properties.setProperty("logging.properties.file",
                     "classpath:simpledbm.logging.properties");
             properties.setProperty("logging.properties.type", "log4j");
-            properties.setProperty("storage.basePath",
-                    "testdata/TestBTreeManager");
+            properties.setProperty("storage.basePath", basePath);
 
 //            platform = new PlatformImpl(properties);
             this.platform = platform;

@@ -48,7 +48,8 @@ public interface IndexContainer {
      * Inserts a new key and location. If the Index is unique, only one instance
      * of key is allowed. In non-unique indexes, multiple instances of the same
      * key may exist, but only one instance of the combination of key/location
-     * is allowed.
+     * is allowed. A key comparing equal to the logical maximum is
+     * reserved for the tree and cannot be inserted.
      * <p>
      * The caller must obtain a Shared lock on the Index Container prior to this
      * call.
@@ -62,7 +63,9 @@ public interface IndexContainer {
     public void insert(Transaction trx, IndexKey key, Location location);
 
     /**
-     * Deletes specified key and location.
+     * Deletes the specified key and location. Even in a unique index,
+     * the location must match the stored row. The logical maximum
+     * cannot be deleted.
      * <p>
      * The caller must obtain a Shared lock on the Index Container prior to this
      * call.
@@ -72,6 +75,8 @@ public interface IndexContainer {
      * @param trx Transaction managing the delete
      * @param key Key to be deleted
      * @param location Location associated with the key
+     * @throws IndexException if the entry is absent, its location differs
+     *         or the key compares equal to the logical maximum
      */
     public void delete(Transaction trx, IndexKey key, Location location);
 
