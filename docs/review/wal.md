@@ -71,9 +71,8 @@ also makes flush progress depend on the archive worker when the pool fills.
 
 ## Risks to reproduce
 
-These are inspection findings and proposed tests. The consumer tests
-inject failures above the storage layer. They do not prove WAL persistence
-or establish the outcome of the crash scenarios below.
+[Storage fault tests](#storage-fault-tests) reproduced WAL-001 and WAL-003.
+The remaining scenarios are inspection findings pending dedicated tests.
 
 | ID | Priority | Evidence and proposed test |
 | --- | --- | --- |
@@ -111,6 +110,49 @@ mvn -B -f build/pom.xml -pl :simpledbm-rss -am "-Dtest=TestWalContract,TestLsn,T
 These tests observe reported durability and clean restart. Background writes
 can still occur. Proving physical persistence and crash recovery requires the
 fault tests above. No production code or file format changed in this pass.
+
+## Storage fault tests
+
+[CrashStorage](../../projects/simpledbm-rss/src/test/java/org/simpledbm/rss/impl/wal/CrashStorage.java)
+keeps separate visible and durable bytes per file. Synchronous writes
+persist immediately. Buffered writes persist only on a successful force
+of that file. Capture the durable image **before** shutdown and reopen it
+with a fresh manager. Immutable file contents isolate the image from later
+cleanup. The model assumes atomic individual writes and persistent file
+names. It does not model torn sectors, directory loss or device behaviour.
+The portable test inputs are the ordered file operations, pause or failure
+point, acknowledged LSNs and expected payloads.
+
+[TestWalCrash](../../projects/simpledbm-rss/src/test/java/org/simpledbm/rss/impl/wal/TestWalCrash.java)
+checks the storage model, synchronous crash recovery and failure of the
+outgoing force. A failed force propagates to the caller without acknowledging
+the successor. Retrying the flush succeeds in this specific case.
+
+The switch test uses 2,048-byte files and buffers, four slots and a buffer
+limit of three. Each 1,300-byte payload occupies a separate logical file.
+After forcing record 1, pause the writer just before it writes the header
+of file 2. While that flush is pending, a second thread appends and reads
+`(3, 17)` and `(4, 17)` without issuing any storage operations. Resume the
+writer, flush through file 4 and recover all four payloads from the durable
+image. This demonstrates progress at this particular switch boundary.
+It does not establish a strict memory bound or progress at every lock wait.
+
+On JDK 25 the focused suite (`TestWalCrash`, `TestWalContract`,
+`TestLogManager` and `TestLsn`) passed all 15 tests. The four regular
+`TestWalCrash` cases also passed ten consecutive runs with assertions enabled.
+
+Two additional recovery assertions expose existing defects. Run them
+explicitly from the repository root. The command currently fails on both
+assertions. Enable each unconditionally when its defect is fixed.
+
+```powershell
+mvn -B -o -f build/pom.xml -pl :simpledbm-rss -am "-Dtest=TestWalCrash" "-Dwal.test.crashProbes=true" "-Dsurefire.failIfNoSpecifiedTests=false" test
+```
+
+| Finding | Crash point | Result on `c2958f94` |
+| --- | --- | --- |
+| WAL-001 | Take the synchronous image at the paused header write. The control files already select the successor. | Restart rejects the old header of `./a.1` with `SIMPLEDBM-ERW00013`. Even the previously acknowledged first record is inaccessible through normal startup. |
+| WAL-003 | Start from a synchronously formatted log, reopen with buffered writes, append three bytes and flush through `(1, 17)`. | The manager reports `(1, 17)` durable. Restart returns `(0, 0)`. No switch or archive work is required to lose this record. |
 
 ## Candidate design
 
