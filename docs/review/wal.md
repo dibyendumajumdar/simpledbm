@@ -57,6 +57,9 @@ checkpoint captures it.
 
 ## Existing switch protocol
 
+[Crash-safe file switching](WAL-SWITCH.md) proposes a compatible ordering
+for WAL-001 and WAL-002. The following describes the current implementation.
+
 In [LogManagerImpl](../../projects/simpledbm-rss/src/main/java/org/simpledbm/rss/impl/wal/LogManagerImpl.java),
 `insert` assigns LSNs and inserts an end marker when the next record will
 not fit. The flush path performs the physical switch later. It flushes the
