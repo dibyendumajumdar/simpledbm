@@ -91,16 +91,72 @@ An internal node's last separator doubles as its high key. Keep the
 stored entry alive through log serialization. Copy any borrowed page
 bytes before modifying the slot or releasing the page.
 
+## Second pass – structural changes
+
+The [leaf split](../split-leaf.dot) and [internal split](../split-nonleaf.dot)
+publish a right link before a parent link is needed. Link gives the new
+right child the old parent bound and installs the left child's own bound.
+Unlink transfers the right bound back to the left child. This leaves the
+right child reachable through the left during merge or redistribution.
+Only the forward link is authoritative. Splitting a page does not repair
+the former right neighbour's left pointer.
+
+### Redistribution used the wrong recovery decoder
+
+The four omitted `testNewRedistribute` cases passed with their original XML
+fixtures. A clean shutdown could persist the correct pages without replaying
+the record. Reading the actual WAL through the registered factory exposed
+the defect in all four cases. The single-entry decoder interpreted the
+two-byte count as part of an item.
+
+The writer now uses the existing `TYPE_NEWREDISTRIBUTE_OPERATION` for
+counted lists. The old type remains registered for genuine single-entry
+records. The layouts are unchanged. This fix cannot reliably distinguish
+previously mistagged records from genuine old records.
+
+The active suite now moves entries in both directions on leaves and internal
+pages. It checks which sibling stays latched at the inclusive boundary
+`(d2, 11)` and just beyond it at `(d2, 12)`. It replays the decoded record
+on independent copies of the original pages and compares the serialized
+results with both live pages. The XML checks after abort and reopen also
+compare child pointers explicitly because entry equality ignores them.
+
+### Root contraction omitted a recovery target
+
+The [space management design](../btree-space-management.rst) discusses
+several ways to shorten map latch lifetimes. Split and root growth log
+an undoable allocation, release the map and log a compensation record
+that skips the allocation on rollback. Tests check the new page number,
+allocation bit and undo pointer against the preceding WAL record.
+
+Merge and root contraction mark the retired node deallocated, release
+its latch and separately log a redo-only map update. The contraction
+record already stored the map number and had a redo branch to clear the
+bit, but its page list excluded the map. Restart could never invoke that
+branch. The list now includes the map just as merge does. The tests read
+both kinds of log record and apply redo to an allocated bit on a detached
+map page. They do not simulate a process crash.
+
+There is still a possible space leak. If the separate update is lost and
+an unrelated change has advanced the map's on-disk LSN past the structural
+record, restart can skip the bit clear. Reproduce this interleaving during
+the recovery pass with the [FSM review](fsm.md). Never unconditionally
+clear an old allocation bit because the page may have been reused.
+
+For a native port, preserve the order and lifetime of moved entries through
+logging and both page updates. After redistribution the cursor owns only
+the selected sibling's update latch and pin. Keep the map page number and
+retired page number by value across release of the retired page.
+
+Java 25 Maven verification passed 9 common and 213 RSS tests. The same
+Windows symbolic-link limitation applied. After adding the allocation
+chain assertions, all 50 B-tree tests passed under JUnit with `-ea`.
+
 ## Remaining passes
 
-1. Trace [leaf splits](../split-leaf.dot), [internal splits](../split-nonleaf.dot),
-   linking, unlinking, redistribution, merge and root height changes.
-   Check allocation and failure cleanup against the
-   [space management design](../btree-space-management.rst) and [FSM review](fsm.md).
-   Validate the four unregistered `testNewRedistribute` fixtures before enabling them.
-2. Check scan positioning, isolation, next-key locks and retries against
+1. Check scan positioning, isolation, next-key locks and retries against
    the [reference manual](../referencemanual.tex). Replace timing assumptions
    with explicit coordination where possible.
-3. Test redo, logical undo and restart at partial multi-page writes,
+2. Test redo, logical undo and restart at partial multi-page writes,
    including failures between dirty-page updates. Cross-check the
    [transaction](tx.md) and [WAL](wal.md) reviews.

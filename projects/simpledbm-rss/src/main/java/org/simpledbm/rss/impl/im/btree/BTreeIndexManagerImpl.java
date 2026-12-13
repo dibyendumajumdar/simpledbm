@@ -1932,7 +1932,7 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
 
             NewRedistributeOperation redistributeOperation = new NewRedistributeOperation(
                     BTreeIndexManagerImpl.MODULE_ID,
-                    BTreeIndexManagerImpl.TYPE_REDISTRIBUTE_OPERATION,
+                    BTreeIndexManagerImpl.TYPE_NEWREDISTRIBUTE_OPERATION,
                     btreeMgr.objectFactory, keyFactoryType,
                     locationFactoryType, leftSiblingNode.isLeaf(), isUnique());
 
@@ -6766,16 +6766,14 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
         }
 
         /**
-         * This log record will be applied to the root page, and the child page
-         * that is to be deallocated. It can also be applied to the space map
-         * page, but we handle the space map page update separately in the
-         * interest of high concurrency.
+         * As for merge, include the map in restart redo in case the separate
+         * space-map update was never logged. Normal execution still releases
+         * the child latch before fixing the map.
          */
         public final PageId[] getPageIds() {
-            //			return new PageId[] { getPageId(), new PageId(getPageId().getContainerId(), childPageNumber),
-            //					new PageId(getPageId().getContainerId(), childPageSpaceMap) };
             return new PageId[] { getPageId(),
-                    new PageId(getPageId().getContainerId(), childPageNumber) };
+                    new PageId(getPageId().getContainerId(), childPageNumber),
+                    new PageId(getPageId().getContainerId(), childPageSpaceMap) };
         }
 
         public StringBuilder appendTo(StringBuilder sb) {

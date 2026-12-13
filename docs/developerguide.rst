@@ -3287,10 +3287,12 @@ space map update. In the interests of high concurrency, the space map
 page update is handled as a separate redo only action which is logged
 after the merge operation. 
 
-If this space map update log record does not survive a system crash, 
-then the page will end up appearing allocated. However the actual page will 
-be marked as deallocated, and hence can be reclaimed later on, although
-this is not implemented.
+The merge record also names the space map as a redo target. If a crash
+prevents the separate update from reaching the log, restart can clear
+the bit when it replays the merge on an older map page. A later update
+to another bit on the same map can advance its page LSN past the merge.
+In that case restart can skip the merge on the map and leave the retired
+page allocated. There is no background reclamation pass.
 
 The Merge Operation is logged as a Multi-Page Redo only record.
 
@@ -3350,10 +3352,13 @@ The psuedo code is shown below.
 
 Redistribute Keys Operation
 ---------------------------
-The implementation of this differs from the published algorithm. It
-moves one key from the overpopulated node to the sibling node,
-rather than evenly redistributing the keys across the two
-nodes.
+During underflow repair the right sibling is an indirect child.
+If the two nodes cannot merge, the tree uses their free space and
+slot lengths to choose a contiguous group of entries to move. It
+moves a prefix of the right sibling or a suffix of the left sibling,
+preserving key order. On leaves it replaces the left high key with
+a copy of the new last data entry. A search equal to that boundary
+continues on the left.
 
 For example, before the Redistribute Operation:
 
@@ -3365,8 +3370,9 @@ After the Redistribute Operation:
 .. image:: images/redistribute.png
    :scale: 50
 
-The Redistribute Key operation is logged using a Multi-Page
-redo only log record.
+One redo-only log record covers both siblings. It stores the target
+sibling, the entry count and the entries in ascending order. The older
+single-entry operation has a separate log type and no entry count.
 
 Increase Tree Height Operation
 ------------------------------
@@ -3406,17 +3412,11 @@ Decrease Tree Height Operation
 ------------------------------
 This differs from the published algorithm.
 
-To increase concurrency, the  space map page update is logged after the 
-SMO as a separate redo only action. This improves concurrency because
-the space map page latch is not held exclusively during the SMO. However, 
-it has the disadvantage that if the SMO survives a system crash, and the 
-log for the space map page updates does not survive,
-then the page will remain allocated on the space map, even though it is no
-longer in use. It is posible to identify deallocated pages by checking
-the page flags for the BTreeNode but this is not implemented.
-
-The Decrease Tree Height Operation is logged as Multi Page Redo only
-log record.
+When the root has a single child with no right sibling, the tree copies
+the child into the root and marks the child deallocated. The redo-only
+record names the root, child and child's space map. Normal execution
+releases the child latch before logging the separate map update.
+The same recovery limitations described under Merge Operation apply.
 
 Index Scans
 -----------

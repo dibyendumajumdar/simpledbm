@@ -60,6 +60,7 @@ import org.simpledbm.common.util.ByteString;
 import org.simpledbm.junit.BaseTestCase;
 import org.simpledbm.rss.api.bm.BufferAccessBlock;
 import org.simpledbm.rss.api.fsm.FreeSpaceManager;
+import org.simpledbm.rss.api.fsm.FreeSpaceMapPage;
 import org.simpledbm.rss.api.im.IndexContainer;
 import org.simpledbm.rss.api.im.IndexManager;
 import org.simpledbm.rss.api.im.IndexScan;
@@ -80,7 +81,9 @@ import org.simpledbm.rss.api.st.StorageContainer;
 import org.simpledbm.rss.api.st.StorageContainerFactory;
 import org.simpledbm.rss.api.st.StorageManager;
 import org.simpledbm.rss.api.tx.BaseLockable;
+import org.simpledbm.rss.api.tx.Compensation;
 import org.simpledbm.rss.api.tx.LoggableFactory;
+import org.simpledbm.rss.api.tx.MultiPageRedo;
 import org.simpledbm.rss.api.tx.Savepoint;
 import org.simpledbm.rss.api.tx.Transaction;
 import org.simpledbm.rss.api.tx.TransactionalModuleRegistry;
@@ -559,6 +562,9 @@ public class TestBTreeManager extends BaseTestCase {
                     IndexItem item = loadPageOp.items.get(i);
                     IndexItem item1 = node.getItem(k);
                     assertEquals(item, item1);
+                    if (!node.isLeaf()) {
+                        assertEquals(item.getChildPageNumber(), item1.getChildPageNumber());
+                    }
                 }
             } finally {
                 bab.unfix();
@@ -590,6 +596,7 @@ public class TestBTreeManager extends BaseTestCase {
                     bcursor.searchKey = generateKey(btree.indexItemFactory,
                             "da", 5, -1, testLeaf);
                     btree.doSplit(trx, bcursor);
+                    checkAllocationLog(db, trx);
                 } finally {
                     if (okay)
                         trx.commit();
@@ -645,6 +652,7 @@ public class TestBTreeManager extends BaseTestCase {
                 try {
                     // System.out.println("--> MERGING PAGE");
                     btree.doMerge(trx, bcursor);
+                    checkReleaseRedo(db, bcursor.getQ().getPage(), r);
                 } finally {
                     if (okay)
                         trx.commit();
@@ -1016,6 +1024,7 @@ public class TestBTreeManager extends BaseTestCase {
                             "da", 5, -1, testLeaf);
                     // System.out.println("--> INCREASING TREE HEIGHT");
                     btree.doIncreaseTreeHeight(trx, bcursor);
+                    checkAllocationLog(db, trx);
                 } finally {
                     if (okay)
                         trx.commit();
@@ -1069,6 +1078,7 @@ public class TestBTreeManager extends BaseTestCase {
                             "da", 5, -1, testLeaf);
                     // System.out.println("--> DECREASING TREE HEIGHT");
                     btree.doDecreaseTreeHeight(trx, bcursor);
+                    checkReleaseRedo(db, bcursor.getP().getPage(), q);
                 } finally {
                     if (okay)
                         trx.commit();
@@ -1084,51 +1094,95 @@ public class TestBTreeManager extends BaseTestCase {
         }
     }
 
-    void doNewRedistribute(boolean testLeaf) throws Exception {
-        boolean testUnique = false;
+    private void checkAllocationLog(BTreeDB db, Transaction trx) {
+        var op = db.loggableFactory.getInstance(db.logmgr.read(trx.getLastLsn()));
+        PageId[] pages = ((MultiPageRedo) op).getPageIds();
+        assertEquals(2, pages.length);
+        assertEquals(new PageId(1, 2), pages[0]);
+        var allocation = (FreeSpaceManagerImpl.UndoableUpdateSpaceMapPage)
+                db.loggableFactory.getInstance(db.logmgr.read(op.getPrevTrxLsn()));
+        assertEquals(new PageId(1, 1), allocation.getPageId());
+        assertEquals(pages[1].getPageNumber(), allocation.getPageNumber());
+        assertEquals(1, allocation.getSpaceValue());
+        // Aborting the caller must skip the allocation of the new live page.
+        assertEquals(allocation.getPrevTrxLsn(), ((Compensation) op).getUndoNextLsn());
+    }
 
-        final BTreeDB db = new BTreeDB(platform, false);
-        final PlatformObjects po = db.platform
-                .getPlatformObjects(IndexManager.LOGGER_NAME);
+    private void checkReleaseRedo(BTreeDB db, Page survivor, int retired) {
+        MultiPageRedo op = (MultiPageRedo) db.loggableFactory.getInstance(
+                db.logmgr.read(survivor.getPageLsn()));
+        PageId mapId = new PageId(1, 1);
+        assertEquals(Arrays.asList(survivor.getPageId(), new PageId(1, retired), mapId),
+                Arrays.asList(op.getPageIds()));
+        // Simulate a crash before the separate space-map update.
+        FreeSpaceMapPage map = (FreeSpaceMapPage) db.pageFactory.retrieve(mapId);
+        map.latchExclusive();
         try {
-            final BTreeImpl btree = db.btreeMgr.getBTreeImpl(1,
-                    TYPE_STRINGKEYFACTORY, TYPE_ROWLOCATIONFACTORY, testUnique);
-            BufferAccessBlock bab = db.bufmgr.fixShared(new PageId(1, 2), 0);
-            try {
-                BTreeNode node = new BTreeNode(po, btree.indexItemFactory, bab
-                        .getPage());
-                node.dump();
-            } finally {
-                bab.unfix();
-            }
-            bab = db.bufmgr.fixShared(new PageId(1, 3), 0);
-            try {
-                BTreeNode node = new BTreeNode(po, btree.indexItemFactory, bab
-                        .getPage());
-                node.dump();
-            } finally {
-                bab.unfix();
-            }
+            map.setSpaceBits(retired, 1);
+            db.btreeMgr.redo(map, op);
+            assertEquals(0, map.getSpaceBits(retired));
+        } finally {
+            map.unlatchExclusive();
+        }
+    }
 
-            BTreeContext bcursor = new BTreeContext(db.tracer);
-            bcursor.setQ(db.bufmgr.fixForUpdate(new PageId(1, 2), 0));
-            bcursor.setR(db.bufmgr.fixForUpdate(new PageId(1, 3), 0));
+    private void checkRedistributionRedo(BTreeDB db, Page copy, MultiPageRedo op, Lsn lsn) {
+        copy.latchExclusive();
+        try {
+            db.btreeMgr.redo(copy, op);
+            copy.setPageLsn(lsn);
+            BufferAccessBlock live = db.bufmgr.fixShared(copy.getPageId(), 0);
             try {
-                Transaction trx = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
-                boolean okay = false;
-                try {
-                    bcursor.searchKey = generateKey(btree.indexItemFactory,
-                            "da", 5, -1, testLeaf);
-                    btree.doNewRedistribute(trx, bcursor);
-                } finally {
-                    if (okay)
-                        trx.commit();
-                    else {
-                        trx.abort();
-                    }
-                }
+                ByteBuffer expected = ByteBuffer.allocate(copy.getStoredLength());
+                ByteBuffer actual = ByteBuffer.allocate(copy.getStoredLength());
+                live.getPage().store(expected);
+                copy.store(actual);
+                assertEquals(expected.flip(), actual.flip());
             } finally {
-                bcursor.unfixQ();
+                live.unfix();
+            }
+        } finally {
+            copy.unlatchExclusive();
+        }
+    }
+
+    void doNewRedistribute(boolean testLeaf, boolean moveLeft) throws Exception {
+        final BTreeDB db = new BTreeDB(platform, false);
+        try {
+            BTreeImpl btree = db.btreeMgr.getBTreeImpl(1,
+                    TYPE_STRINGKEYFACTORY, TYPE_ROWLOCATIONFACTORY, false);
+            // The fixture was closed and reopened. Keep independent pre-images for redo.
+            Page left = db.pageFactory.retrieve(new PageId(1, 2));
+            Page right = db.pageFactory.retrieve(new PageId(1, 3));
+            BTreeContext bcursor = new BTreeContext(db.tracer);
+            Transaction trx = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            try {
+                try {
+                    bcursor.setQ(db.bufmgr.fixForUpdate(left.getPageId(), 0));
+                    bcursor.setR(db.bufmgr.fixForUpdate(right.getPageId(), 0));
+                    // The new inclusive boundary is (d2, 11). Also test its successor.
+                    bcursor.searchKey = generateKey(btree.indexItemFactory,
+                            "d2", moveLeft ? 11 : 12, -1, testLeaf);
+                    btree.doNewRedistribute(trx, bcursor);
+                    assertNull(bcursor.getR());
+                    assertTrue(bcursor.getQ().isLatchedForUpdate());
+                    assertEquals(moveLeft ? left.getPageId() : right.getPageId(),
+                            bcursor.getQ().getPage().getPageId());
+                } finally {
+                    bcursor.unfixR();
+                    bcursor.unfixQ();
+                }
+                Lsn lsn = trx.getLastLsn();
+                var record = db.loggableFactory.getInstance(db.logmgr.read(lsn));
+                assertEquals(BTreeIndexManagerImpl.NewRedistributeOperation.class, record.getClass());
+                var op = (BTreeIndexManagerImpl.NewRedistributeOperation) record;
+                assertEquals(Arrays.asList(left.getPageId(), right.getPageId()),
+                        Arrays.asList(op.getPageIds()));
+                checkRedistributionRedo(db, left, op, lsn);
+                checkRedistributionRedo(db, right, op, lsn);
+            } finally {
+                // The structural change must survive transaction rollback.
+                trx.abort();
             }
         } finally {
             db.shutdown();
@@ -2400,7 +2454,7 @@ public class TestBTreeManager extends BaseTestCase {
     public void testNewRedistribute1() throws Exception {
         doInitContainer();
         doLoadXml(false, "org/simpledbm/rss/impl/im/btree/data10nul.xml");
-        doNewRedistribute(true);
+        doNewRedistribute(true, true);
         doValidateTree("org/simpledbm/rss/impl/im/btree/testNewRedistribute.xml");
     }
 
@@ -2410,7 +2464,7 @@ public class TestBTreeManager extends BaseTestCase {
     public void testNewRedistribute2() throws Exception {
         doInitContainer();
         doLoadXml(false, "org/simpledbm/rss/impl/im/btree/data11nul.xml");
-        doNewRedistribute(true);
+        doNewRedistribute(true, false);
         doValidateTree("org/simpledbm/rss/impl/im/btree/testNewRedistribute.xml");
     }
 
@@ -2420,7 +2474,7 @@ public class TestBTreeManager extends BaseTestCase {
     public void testNewRedistribute3() throws Exception {
         doInitContainer();
         doLoadXml(false, "org/simpledbm/rss/impl/im/btree/data10nu.xml");
-        doNewRedistribute(false);
+        doNewRedistribute(false, true);
         doValidateTree("org/simpledbm/rss/impl/im/btree/testNewRedistribute_i.xml");
     }
 
@@ -2430,7 +2484,7 @@ public class TestBTreeManager extends BaseTestCase {
     public void testNewRedistribute4() throws Exception {
         doInitContainer();
         doLoadXml(false, "org/simpledbm/rss/impl/im/btree/data11nu.xml");
-        doNewRedistribute(false);
+        doNewRedistribute(false, false);
         doValidateTree("org/simpledbm/rss/impl/im/btree/testNewRedistribute_i.xml");
     }
 
@@ -3787,6 +3841,10 @@ public class TestBTreeManager extends BaseTestCase {
         TestSuite suite = new TestSuite();
         suite.addTest(new TestBTreeManager("testNodeSearch"));
         suite.addTest(new TestBTreeManager("testSearchIssue64"));
+        suite.addTest(new TestBTreeManager("testNewRedistribute1"));
+        suite.addTest(new TestBTreeManager("testNewRedistribute2"));
+        suite.addTest(new TestBTreeManager("testNewRedistribute3"));
+        suite.addTest(new TestBTreeManager("testNewRedistribute4"));
         suite.addTest(new TestBTreeManager("testPageSplitLeafUnique"));
         suite.addTest(new TestBTreeManager("testPageSplitNonLeafUnique2"));
         suite.addTest(new TestBTreeManager("testPageSplitLeafUnique2"));
