@@ -209,6 +209,33 @@ public class TestIndexItems extends BaseTestCase {
         }
     }
 
+    public void testOverlappingUpdateScans() throws Exception {
+        BTreeDB db = createIndex();
+        try {
+            Transaction trx = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            try {
+                IndexContainer index = db.btreeMgr.getIndex(trx, 1);
+                IndexScan a = index.openScan(trx, key, first, true);
+                IndexScan b = index.openScan(trx, key, first, true);
+                try {
+                    assertTrue(a.fetchNext());
+                    assertTrue(b.fetchNext());
+                    a.close();
+                    assertEquals(LockMode.UPDATE, trx.hasLock(first));
+                    b.close();
+                    assertEquals(LockMode.SHARED, trx.hasLock(first));
+                } finally {
+                    a.close();
+                    b.close();
+                }
+            } finally {
+                trx.abort();
+            }
+        } finally {
+            close(db);
+        }
+    }
+
     public void testScanOnlyReleasesItsOwnLock() throws Exception {
         BTreeDB db = createIndex();
         try {

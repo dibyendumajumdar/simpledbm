@@ -53,7 +53,10 @@ public interface TupleScan {
      * Advancing, including reaching EOF, or closing the scan releases the
      * scan's row lock at READ_COMMITTED and CURSOR_STABILITY. At REPEATABLE_READ
      * and SERIALIZABLE an update scan downgrades an unused update lock to
-     * shared. Exclusive locks acquired by writes remain until transaction end.
+     * shared. When several scans share a row, each scan gives up only its
+     * own request. Another update scan or a prior update lock keeps the row
+     * in update mode. Exclusive locks acquired by writes remain until
+     * transaction end.
      */
     boolean fetchNext();
 

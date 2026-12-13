@@ -38,6 +38,8 @@ package org.simpledbm.rss.impl.tuple;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertThrows;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -62,6 +64,7 @@ import org.simpledbm.rss.api.bm.BufferManager;
 import org.simpledbm.rss.api.fsm.FreeSpaceManager;
 import org.simpledbm.rss.api.latch.LatchFactory;
 import org.simpledbm.rss.api.loc.Location;
+import org.simpledbm.rss.api.locking.LockDuration;
 import org.simpledbm.rss.api.locking.LockManager;
 import org.simpledbm.rss.api.locking.LockMgrFactory;
 import org.simpledbm.rss.api.locking.util.LockAdaptor;
@@ -85,6 +88,8 @@ import org.simpledbm.rss.api.wal.LogManager;
 import org.simpledbm.rss.impl.bm.BufferManagerImpl;
 import org.simpledbm.rss.impl.fsm.FreeSpaceManagerImpl;
 import org.simpledbm.rss.impl.im.btree.BTreeIndexManagerImpl;
+import org.simpledbm.rss.impl.im.btree.TestBTreeManager.StringKey;
+import org.simpledbm.rss.impl.im.btree.TestBTreeManager.StringKeyFactory;
 import org.simpledbm.rss.impl.latch.LatchFactoryImpl;
 import org.simpledbm.rss.impl.locking.LockManagerFactoryImpl;
 import org.simpledbm.rss.impl.locking.LockManagerImpl;
@@ -262,6 +267,57 @@ public class TestTupleManager extends BaseTestCase {
         }
     }
 
+    public void testFirstSpaceCandidateDisappears() throws Exception {
+        try (TupleDB db = newDatabase()) {
+            Transaction setup = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            TupleContainer rows = db.tuplemgr.getTupleContainer(setup, 1);
+            Location[] ids = new Location[18];
+            for (int n = 0; n < ids.length; n++) {
+                ids[n] = insert(setup, rows, 7000);
+            }
+            setup.commit();
+
+            Transaction deleting = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            Transaction inserting = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            try {
+                TupleContainer container = db.tuplemgr.getTupleContainer(deleting, 1);
+                container.delete(deleting, ids[1]);
+                container.delete(deleting, ids[2]);
+                var beforeFirst = deleting.createSavepoint(false);
+                container.delete(deleting, ids[0]);
+
+                // Interleave rollback after the search leaves page 2. The
+                // cursor can now revisit pages 3 and 4 but never page 2.
+                int[] visits = { 0 };
+                Transaction observed = (Transaction) Proxy.newProxyInstance(
+                        Transaction.class.getClassLoader(), new Class<?>[] { Transaction.class },
+                        (proxy, method, args) -> {
+                            if (method.getName().equals("hasLock")) {
+                                if (++visits[0] == 2) {
+                                    assertEquals(ids[1], args[0]);
+                                    deleting.rollback(beforeFirst);
+                                }
+                                assertTrue("Repeated space search", visits[0] <= 6);
+                            }
+                            try {
+                                return method.invoke(inserting, args);
+                            } catch (InvocationTargetException e) {
+                                throw e.getCause();
+                            }
+                        });
+                Location added = insert(observed,
+                        db.tuplemgr.getTupleContainer(observed, 1), 4000);
+                assertTrue(added.getX() >= 20);
+                assertTrue(visits[0] >= 3);
+                deleting.acquireLock(ids[0], LockMode.SHARED, LockDuration.MANUAL_DURATION);
+                assertEquals(7002, container.read(ids[0]).length);
+            } finally {
+                inserting.abort();
+                deleting.abort();
+            }
+        }
+    }
+
     public void testUncommittedDeleteForcesExtension() throws Exception {
         try (TupleDB db = newDatabase()) {
             Transaction setup = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
@@ -342,6 +398,180 @@ public class TestTupleManager extends BaseTestCase {
                     trx.abort();
                 }
             }
+        }
+    }
+
+    public void testOverlappingUpdateScans() throws Exception {
+        try (TupleDB db = newDatabase()) {
+            Transaction setup = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            Location id = insert(setup, db.tuplemgr.getTupleContainer(setup, 1), 32);
+            setup.commit();
+            for (IsolationMode mode : new IsolationMode[] { IsolationMode.SERIALIZABLE,
+                    IsolationMode.REPEATABLE_READ, IsolationMode.CURSOR_STABILITY,
+                    IsolationMode.READ_COMMITTED }) {
+                for (boolean oldestFirst : new boolean[] { true, false }) {
+                    Transaction trx = db.trxmgr.begin(mode);
+                    try {
+                        TupleScan first = db.tuplemgr.getTupleContainer(trx, 1).openScan(trx, true);
+                        TupleScan second = db.tuplemgr.getTupleContainer(trx, 1).openScan(trx, true);
+                        assertTrue(first.fetchNext());
+                        assertTrue(second.fetchNext());
+                        TupleScan third = db.tuplemgr.getTupleContainer(trx, 1).openScan(trx, true);
+                        assertTrue(third.fetchNext());
+                        third.close();
+                        assertEquals(LockMode.UPDATE, trx.hasLock(id));
+                        TupleScan leaving = oldestFirst ? first : second;
+                        TupleScan remaining = oldestFirst ? second : first;
+                        leaving.close();
+                        leaving.close();
+                        assertEquals(mode.toString(), LockMode.UPDATE, trx.hasLock(id));
+                        assertEquals(34, remaining.getCurrentTuple().length);
+                        assertFalse(remaining.fetchNext());
+                        remaining.close();
+                        boolean retain = mode == IsolationMode.SERIALIZABLE
+                                || mode == IsolationMode.REPEATABLE_READ;
+                        assertEquals(retain ? LockMode.SHARED : LockMode.NONE, trx.hasLock(id));
+                    } finally {
+                        trx.abort();
+                    }
+                }
+            }
+        }
+    }
+
+    public void testTupleAndIndexUpdateScans() throws Exception {
+        try (TupleDB db = newDatabase()) {
+            final short keyType = 25000;
+            db.objectFactory.registerSingleton(keyType, new StringKeyFactory());
+            Transaction setup = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            db.btreeMgr.createIndex(setup, "index.dat", 2, 8, keyType,
+                    db.tuplemgr.getLocationFactoryType(), true);
+            Location id = insert(setup, db.tuplemgr.getTupleContainer(setup, 1), 32);
+            StringKey key = new StringKey("sample");
+            db.btreeMgr.getIndex(setup, 2).insert(setup, key, id);
+            setup.commit();
+
+            Transaction trx = db.trxmgr.begin(IsolationMode.REPEATABLE_READ);
+            try {
+                TupleScan scan = db.tuplemgr.getTupleContainer(trx, 1).openScan(trx, true);
+                var index = db.btreeMgr.getIndex(trx, 2).openScan(trx, key, id, true);
+                try {
+                    assertTrue(scan.fetchNext());
+                    assertTrue(index.fetchNext());
+                    assertEquals(id, index.getCurrentLocation());
+                    index.close();
+                    assertEquals(LockMode.UPDATE, trx.hasLock(id));
+                    assertFalse(scan.fetchNext());
+                    assertEquals(LockMode.SHARED, trx.hasLock(id));
+                } finally {
+                    index.close();
+                    scan.close();
+                }
+            } finally {
+                trx.abort();
+            }
+        }
+    }
+
+    public void testPriorUpdateLock() throws Exception {
+        try (TupleDB db = newDatabase()) {
+            Transaction setup = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            Location id = insert(setup, db.tuplemgr.getTupleContainer(setup, 1), 32);
+            setup.commit();
+            Transaction trx = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            try {
+                trx.acquireLock(id, LockMode.UPDATE, LockDuration.COMMIT_DURATION);
+                TupleScan scan = db.tuplemgr.getTupleContainer(trx, 1).openScan(trx, true);
+                assertTrue(scan.fetchNext());
+                scan.close();
+                assertEquals(LockMode.UPDATE, trx.hasLock(id));
+            } finally {
+                trx.abort();
+            }
+        }
+    }
+
+    public void testUpdateOverSharedScan() throws Exception {
+        try (TupleDB db = newDatabase()) {
+            Transaction setup = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            Location id = insert(setup, db.tuplemgr.getTupleContainer(setup, 1), 32);
+            setup.commit();
+            Transaction trx = db.trxmgr.begin(IsolationMode.READ_COMMITTED);
+            try {
+                TupleContainer rows = db.tuplemgr.getTupleContainer(trx, 1);
+                TupleScan reader = rows.openScan(trx, false);
+                TupleScan updater = rows.openScan(trx, true);
+                assertTrue(reader.fetchNext());
+                assertTrue(updater.fetchNext());
+                assertEquals(LockMode.UPDATE, trx.hasLock(id));
+                updater.close();
+                assertEquals(LockMode.SHARED, trx.hasLock(id));
+                reader.close();
+                assertEquals(LockMode.NONE, trx.hasLock(id));
+            } finally {
+                trx.abort();
+            }
+        }
+    }
+
+    public void testInsertWaitOnFullPage() throws Exception {
+        insertAfterWait(true);
+    }
+
+    public void testInsertWaitOnOccupiedSlot() throws Exception {
+        insertAfterWait(false);
+    }
+
+    private void insertAfterWait(boolean fillPage) throws Exception {
+        try (TupleDB db = newDatabase()) {
+            TupleId candidate = new TupleId(new PageId(1, 2), 0);
+            Transaction owner = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            TupleContainer rows = db.tuplemgr.getTupleContainer(owner, 1);
+            owner.acquireLock(candidate, LockMode.EXCLUSIVE, LockDuration.COMMIT_DURATION);
+            CountDownLatch waiting = new CountDownLatch(1);
+            ((LockManagerImpl) db.lockmgr).addLockEventListener((who, resource, mode) -> {
+                if (candidate.equals(resource) && mode == LockMode.EXCLUSIVE) {
+                    waiting.countDown();
+                }
+            });
+            FutureTask<Location> worker = new FutureTask<>(() -> {
+                Transaction trx = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+                try {
+                    TupleContainer container = db.tuplemgr.getTupleContainer(trx, 1);
+                    Location added = insert(trx, container, 32);
+                    assertEquals(LockMode.NONE, trx.hasLock(candidate));
+                    assertEquals(LockMode.EXCLUSIVE, trx.hasLock(added));
+                    assertEquals(34, container.read(added).length);
+                    return added;
+                } finally {
+                    trx.abort();
+                }
+            });
+            new Thread(worker, "waiting-inserter").start();
+            boolean committed = false;
+            Location added;
+            try {
+                assertTrue(waiting.await(10, TimeUnit.SECONDS));
+                // Hold the advanced cursor out of the pool so the owner
+                // searches from the beginning and takes the disputed slot.
+                var advanced = db.spacemgr.getPooledSpaceCursor(1);
+                try {
+                    TupleManagerImpl manager = (TupleManagerImpl) db.tuplemgr;
+                    int length = fillPage ? manager.getPageSpace() - manager.getPageSlotOverhead()
+                            - new TupleSegment().overhead() - 2 : 32;
+                    assertEquals(candidate, insert(owner, rows, length));
+                } finally {
+                    db.spacemgr.releaseSpaceCursor(advanced);
+                }
+                owner.commit();
+                committed = true;
+            } finally {
+                if (!committed) owner.abort();
+                ((LockManagerImpl) db.lockmgr).clearLockEventListeners();
+                added = worker.get(15, TimeUnit.SECONDS);
+            }
+            assertEquals(!fillPage, candidate.getX() == added.getX());
+            assertFalse(candidate.equals(added));
         }
     }
 
@@ -872,6 +1102,13 @@ public class TestTupleManager extends BaseTestCase {
         suite.addTest(new TestTupleManager("testScanWaitsForDelete"));
         suite.addTest(new TestTupleManager("testSegmentedUpdateRollback"));
         suite.addTest(new TestTupleManager("testUncommittedDeleteForcesExtension"));
+        suite.addTest(new TestTupleManager("testOverlappingUpdateScans"));
+        suite.addTest(new TestTupleManager("testPriorUpdateLock"));
+        suite.addTest(new TestTupleManager("testUpdateOverSharedScan"));
+        suite.addTest(new TestTupleManager("testInsertWaitOnFullPage"));
+        suite.addTest(new TestTupleManager("testInsertWaitOnOccupiedSlot"));
+        suite.addTest(new TestTupleManager("testFirstSpaceCandidateDisappears"));
+        suite.addTest(new TestTupleManager("testTupleAndIndexUpdateScans"));
         return suite;
     }
 

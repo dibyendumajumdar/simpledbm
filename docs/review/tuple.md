@@ -1,6 +1,6 @@
 # Tuple manager review (`tuple`)
 
-[RSS review plan](REVIEW-PLAN.md) | Two passes, 13 December 2026
+[RSS review plan](REVIEW-PLAN.md) | Three passes, 13 December 2026
 
 ## Scope
 
@@ -12,7 +12,7 @@
 The original seven manager tests run in sequence against one database.
 They cover growth, undo, deletion and reuse. Two previously depended on
 sleeps and could finish without checking that the reader actually waited.
-The five additional manager tests and nine restart tests each create
+The 12 additional manager tests and nine restart tests each create
 an independent database.
 
 ## Findings and changes
@@ -115,6 +115,66 @@ page. Only a record that sets the deletion flag needs this map
 adjustment. The test checks that the allocator reuses the deleted
 slot at its original location. See the [developer guide](../developerguide.rst).
 
+### TUP-007 High. Overlapping scans changed each other's row locks
+
+The lock manager grants one combined mode per transaction and row.
+Closing one serializable update scan downgraded the row to shared even
+when a second scan or the caller still required update protection.
+Both tuple and B-tree tests reproduced this. At read committed the
+opposite occurred. Closing an updater left the remaining reader with
+an update lock, blocking other updaters unnecessarily.
+
+[ScanLock](../../projects/simpledbm-rss/src/main/java/org/simpledbm/rss/impl/tx/ScanLock.java)
+now applies one rule to both scan types. Short-lived scans release
+their own request. A retained grant returns to shared mode only after
+the last update request finishes. An exclusive write grant stays
+exclusive. [TX-005](tx.md#tx-005-overlapping-update-requests) describes
+the extra count. The [index review](im.md#cursor-lifetime) covers end
+markers. See the [developer guide](../developerguide.rst) and the
+`TupleScan` and `IndexScan` contracts.
+
+- `testOverlappingUpdateScans` checks three tuple scans across four
+  isolation modes, different close orders, repeated close and EOF.
+  The same named B-tree test checks two index scans.
+- `testPriorUpdateLock` checks a caller's commit-duration update lock.
+  `testUpdateOverSharedScan` checks conversion back to shared.
+- `testTupleAndIndexUpdateScans` uses an index containing a real tuple
+  location. The tuple scan keeps its update lock when the index scan closes.
+
+### TUP-008 Medium. Retrying an insert retained an unrelated exclusive lock
+
+A waiting inserter acquired a commit-duration lock before checking
+whether its tentative slot was still usable. If another writer filled
+the page, retrying elsewhere left that writer's row locked exclusively.
+
+The inserter now drops the page latch and waits with instant duration.
+It fixes the page again, verifies the required space and chooses a slot
+again. Only a successful conditional request under the latch reserves
+a location for the transaction. A wakeup does not reserve the slot.
+This avoids rolling back a savepoint under the page latch.
+
+`testInsertWaitOnFullPage` reproduced the leaked lock.
+`testInsertWaitOnOccupiedSlot` checks reuse of the same page with a
+different slot. Both use the lock manager's queue notification to
+coordinate the intervening insert and check the locks on both locations.
+See Tuple Inserts in the [developer guide](../developerguide.rst).
+
+### TUP-009 High. A disappearing candidate could prevent allocation forever
+
+The free-space search used a second visit to its first candidate to
+detect a full pass. In `testFirstSpaceCandidateDisappears` a rollback
+withdraws page 2 from the map while the inserter checks page 3. Pages
+3 and 4 still have uncommitted deletes. The old code kept alternating
+between those two pages. A bounded visit count makes this a test
+failure without a timeout.
+
+The search now tracks rejected page numbers until extension or return.
+A repeat triggers extension after releasing the map latch. The set is
+allocated only on rejection and takes space proportional to distinct
+rejected candidates. This avoids assuming a search order that
+`FreeSpaceCursor` does not guarantee. See the [FSM review](fsm.md)
+and Tuple Inserts in the [developer guide](../developerguide.rst).
+
 ## Restart coverage
 
 [TestTupleRecovery](../../projects/simpledbm-rss/src/test/java/org/simpledbm/rss/impl/tuple/TestTupleRecovery.java)
@@ -161,7 +221,7 @@ Run from the repository root with JDK 25 in an isolated checkout so
 that test databases stay outside the working tree.
 
 ```text
-mvn -B -o -f build/pom.xml -pl :simpledbm-rss -am "-Dtest=TestTuple*" "-Dsurefire.failIfNoSpecifiedTests=false" test
+mvn -B -o -f build/pom.xml -pl :simpledbm-rss -am "-Dtest=TestTuple*,TestIndexItems" "-Dsurefire.failIfNoSpecifiedTests=false" test
 mvn -B -o -f build/pom.xml -pl :simpledbm-rss -am test
 ```
 
@@ -175,9 +235,19 @@ assertions enabled. The second full Maven run passed 9 common and
 241 RSS tests, including all nine restart tests. The same Windows
 symbolic link limitation applied.
 
-## Next pass
+The third pass ran all 19 manager tests and 13 index item tests three
+times with assertions enabled and two active processors. All 32 passed
+on each run. The full Maven build passed 9 common and 249 RSS tests.
+The concurrent B-tree delete test retried four deadlock victims and
+passed. The same Windows symbolic link limitation applied.
 
-- Test overlapping scans and locks already held by the same transaction.
-  Check how update lock conversions interact with other scan owners.
-- Force insert retries after a lock wait.
-  Check pins, retained locks and progress with several stale candidates.
+## Remaining limits
+
+- A page can change again while an inserter waits. The retry tests
+  exercise controlled contention and make no starvation guarantee.
+- Tuple scans do not save their positions across savepoint rollback.
+  Close and reopen affected scans after rollback. Overlapping requests
+  are tracked by the RSS transaction implementation. See [tx](tx.md)
+  for the boundary with explicit lock operations.
+- Physical log durability and failures during log switching remain
+  part of the [WAL review](wal.md).

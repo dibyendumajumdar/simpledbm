@@ -97,6 +97,8 @@ mvn -B -o -f build/pom.xml -pl :simpledbm-rss -am test
   and cannot repair incorrect before images in existing WAL records.
 - The [tuple review](tuple.md) covers a repeated candidate with an
   uncommitted delete in `testUncommittedDeleteForcesExtension`.
+  [TUP-009](tuple.md) also covers rollback removing the first of three
+  candidates. Tuple allocation now detects any repeated rejection.
   The [index restart tests](im.md#restart-coverage) cover
   interrupted reservations, releases and subsequent reuse. Merge and
   root contraction now include map release in the structural operation.

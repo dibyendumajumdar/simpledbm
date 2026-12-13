@@ -24,7 +24,7 @@ protocol and the physical layout are separate decisions.
 | `TransactionManagerImpl` | `doLogInsert` serialises a record and assigns the returned LSN. `BaseLoggable` stores previous-transaction and undo-next LSNs separately from the WAL's physical predecessor. | Interleave two transactions across rollover and follow both undo chains, including compensation records. |
 | `FreeSpaceManagerImpl` | Logs page changes via transactions and container opens via `logNonTransactionRelatedOperation`. The constructor accepts a log manager but does not use it directly. | Replay container opens before operations that need those containers. |
 | `BTreeIndexManagerImpl` | A structural change such as a split can stamp several pages with one LSN. | Persist only a subset of the pages, restart and repeat redo. Check the LSN reference comparison in `undoDelete` with separately deserialised equal values. |
-| `TupleManagerImpl` | Logs changes and compensation records and checks page LSNs after reacquiring pages. | Roll back a multi-page tuple update across rollover and verify the contents after restart. |
+| `TupleManagerImpl` | Logs a redo-only map adjustment before the data page compensation record during undo. Scans recheck the slot after a lock wait even if the page LSN is unchanged. | Force rollover between the map adjustment and compensation append. Repeat the [tuple restart tests](tuple.md#restart-coverage) and verify payload, links and map entries. |
 | `DatabaseImpl` outside RSS | Table creation uses virtual page (0, 0) for logging. | Include table creation in integration tests. Avoid assuming every record corresponds to a distinct physical data page. |
 
 For a transaction with logged updates, `prepare` normally requests a flush

@@ -74,6 +74,27 @@ are unchanged. `testTrxLocking` checks the count and rollback, and now
 waits for an incompatible UPDATE request before downgrading. A bounded
 future propagates worker failures. No sleeps determine ordering.
 
+## TX-005 Overlapping update requests
+
+The [tuple concurrency review](tuple.md) reproduced a premature
+downgrade in both tuple and index scans. A lock's total reference
+count cannot distinguish two updaters from one updater and one reader.
+`TransactionImpl` now counts extra UPDATE grants on the same row.
+The first such overlap allocates a transaction-local map. Failed and
+instant requests add no references. A scan consumes its update request
+when it leaves a row. A full release, forced release or downgrade out
+of UPDATE clears the entry. The common case of one updater needs no
+additional allocation.
+
+The count has the lifetime of the grant and is never serialized.
+For a native port, retain the row identity while referenced and clear
+the counts on transaction cleanup. Public lock operations keep their
+existing semantics. An explicit downgrade still changes the whole
+grant. The general release API has no requested-mode argument, so
+callers should leave scan-owned references to their scans. Alternative
+transaction implementations lack this internal count and retain the
+single-updater assumption.
+
 ## Verification
 
 The original five tests passed. All nine [transaction tests](../../projects/simpledbm-rss/src/test/java/org/simpledbm/rss/impl/tx/TestTransactionManager2.java)

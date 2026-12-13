@@ -55,6 +55,8 @@ public interface IndexScan {
      * read lock when the scan advances or closes. Repeatable read and
      * serializable retain shared protection on returned rows. Only
      * serializable retains shared protection on the end marker.
+     * An update scan leaves the row in update mode while another tuple
+     * or index scan in the transaction still needs update protection.
      * A rollback to a cursor-saving savepoint made before this scan
      * opened ends the scan.
      */

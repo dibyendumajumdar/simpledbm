@@ -1774,6 +1774,26 @@ public final class TransactionManagerImpl implements TransactionManager {
          */
         int lockPos = -1;
 
+        // The lock manager counts all grants together. Only overlapping
+        // UPDATE requests need extra bookkeeping to decide when a scan
+        // may downgrade the grant. This is transient transaction state.
+        private HashMap<Lockable, Integer> extraUpdates;
+
+        // Consume one UPDATE reference. Return true when a scan can
+        // downgrade any remaining grant to SHARED.
+        boolean finishUpdate(Lockable row) {
+            Integer extra = extraUpdates == null ? null : extraUpdates.get(row);
+            if (extra == null) {
+                return true;
+            }
+            if (extra == 1) {
+                extraUpdates.remove(row);
+            } else {
+                extraUpdates.put(row, extra - 1);
+            }
+            return false;
+        }
+
         /**
          * List of post commit actions.
          */
@@ -2027,6 +2047,12 @@ public final class TransactionManagerImpl implements TransactionManager {
             if (duration == LockDuration.INSTANT_DURATION) {
                 return;
             }
+            if (mode == LockMode.UPDATE && existing == LockMode.UPDATE) {
+                if (extraUpdates == null) {
+                    extraUpdates = new HashMap<>();
+                }
+                extraUpdates.merge(lockable, 1, Integer::sum);
+            }
             if (existing != LockMode.NONE) {
                 /*
                  * We held this lock previously so no need to add to our list.
@@ -2086,7 +2112,11 @@ public final class TransactionManagerImpl implements TransactionManager {
          * 
          */
         private final boolean doReleaseLock(Object lockable) {
-            return trxmgr.lockmgr.release(this, lockable, false);
+            boolean released = trxmgr.lockmgr.release(this, lockable, false);
+            if (released && extraUpdates != null) {
+                extraUpdates.remove(lockable);
+            }
+            return released;
         }
 
         /* (non-Javadoc)
@@ -2105,6 +2135,9 @@ public final class TransactionManagerImpl implements TransactionManager {
         public synchronized final void doDowngradeLock(Object lockable,
                 LockMode downgradeTo) {
             trxmgr.lockmgr.downgrade(this, lockable, downgradeTo);
+            if (extraUpdates != null && downgradeTo != LockMode.UPDATE) {
+                extraUpdates.remove(lockable);
+            }
         }
 
         /* (non-Javadoc)
@@ -2149,6 +2182,9 @@ public final class TransactionManagerImpl implements TransactionManager {
                          * savepoint, it is not required any more.
                          */
                         trxmgr.lockmgr.release(this, lockable, true);
+                        if (extraUpdates != null) {
+                            extraUpdates.remove(lockable);
+                        }
                     }
                 }
                 if (sp != null && i <= sp.lockPos) {

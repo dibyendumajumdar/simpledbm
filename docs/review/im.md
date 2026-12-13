@@ -189,6 +189,13 @@ opened later and dereferenced a null value. Such scans now become
 exhausted. Tests cover rollback before opening, before fetching, on
 a returned row and at the end. Callers must still close the scan.
 
+The [third tuple pass](tuple.md) found that closing an update scan
+could downgrade a row still needed by another updater. Tuple and index
+scans now share the same [transaction-level rule](tx.md#tx-005-overlapping-update-requests).
+`TestIndexItems.testOverlappingUpdateScans` reproduced the premature
+downgrade. `TestTupleManager.testTupleAndIndexUpdateScans` checks both
+scan types on one row. End marker retention is unchanged.
+
 ### Coordinated concurrency tests
 
 Removed the production thread-name delay and the sleeps in the B-tree

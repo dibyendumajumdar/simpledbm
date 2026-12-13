@@ -38,6 +38,7 @@ package org.simpledbm.rss.impl.tuple;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.HashSet;
 import java.util.Properties;
 
 import org.simpledbm.common.api.exception.ExceptionHandler;
@@ -48,7 +49,6 @@ import org.simpledbm.common.api.registry.ObjectFactory;
 import org.simpledbm.common.api.registry.ObjectRegistry;
 import org.simpledbm.common.api.registry.Storable;
 import org.simpledbm.common.api.registry.StorableFactory;
-import org.simpledbm.common.api.tx.IsolationMode;
 import org.simpledbm.common.tools.diagnostics.TraceBuffer;
 import org.simpledbm.common.util.Dumpable;
 import org.simpledbm.common.util.TypeSize;
@@ -89,6 +89,7 @@ import org.simpledbm.rss.api.tx.Transaction;
 import org.simpledbm.rss.api.tx.TransactionalModuleRegistry;
 import org.simpledbm.rss.api.tx.Undoable;
 import org.simpledbm.rss.api.wal.Lsn;
+import org.simpledbm.rss.impl.tx.ScanLock;
 
 /**
  * Implements the Tuple Manager interface as specified in
@@ -227,8 +228,6 @@ public class TupleManagerImpl extends BaseTransactionalModule implements
             "Unexpected IO error occurred while reading tuple data");
     static Message m_ET0007 = new Message('R', 'T', MessageType.ERROR, 7,
             "Invalid call to completeInsert() as startInsert() did not succeed");
-    static Message m_ET0009 = new Message('R', 'T', MessageType.ERROR, 9,
-            "Unexpected error");
 
     public TupleManagerImpl(Platform platform, ObjectRegistry objectFactory,
             LoggableFactory loggableFactory, FreeSpaceManager spaceMgr,
@@ -630,50 +629,31 @@ public class TupleManagerImpl extends BaseTransactionalModule implements
      */
     FindPageResults locateEmptyPage(Transaction trx, int containerId,
             int requiredSpace) {
-        int pageNumber = -1;
-
-        /*
-         * We need some way of deciding whether we are in an endless loop.
-         * This can happen because pages may be marked as available in the free space
-         * map, but in reality be unusable due to uncommitted deletes. The mechanism
-         * we use simply uses the starting page as a signpost.
-         */
-        int previouslySeenPageNumber = -1;
-        BufferAccessBlock bab = null;
-        int maxPageSpace = getPageSpace();
-        int spaceMapPage;
+        // A rollback can remove the first candidate while others remain
+        // unusable. Remember rejections only on the slow path. The cursor
+        // does not promise to visit pages in any particular order.
+        HashSet<Integer> rejected = null;
+        TwoBitSpaceCheckerImpl checker = new TwoBitSpaceCheckerImpl(
+                getPageSpace(), requiredSpace);
         FreeSpaceCursor spcursor = spaceMgr.getPooledSpaceCursor(containerId);
         try {
-            while (pageNumber == -1) {
-                pageNumber = spcursor
-                        .findAndFixSpaceMapPageShared(new TwoBitSpaceCheckerImpl(
-                                maxPageSpace, requiredSpace));
-                /*
-                 * If we hit a page we have seen before then we are looping
-                 * because space map may not be accurate due to uncommitted
-                 * deletes.
-                 */
-                if ((previouslySeenPageNumber != -1 && pageNumber == previouslySeenPageNumber)
-                        || pageNumber == -1) {
+            while (true) {
+                int pageNumber = spcursor.findAndFixSpaceMapPageShared(checker);
+                if (pageNumber == -1 || (rejected != null && rejected.contains(pageNumber))) {
                     // A repeated candidate still holds the shared map latch.
                     // Extension takes the header first and may need this map.
                     spcursor.unfixCurrentSpaceMapPage();
                     spaceMgr.extendContainer(trx, containerId);
-                    pageNumber = spcursor
-                            .findAndFixSpaceMapPageShared(new TwoBitSpaceCheckerImpl(
-                                    maxPageSpace, requiredSpace));
+                    pageNumber = spcursor.findAndFixSpaceMapPageShared(checker);
                     if (pageNumber == -1) {
                         exceptionHandler.errorThrow(this.getClass(),
-                                "doCompleteInsert", new TupleException(
+                                "locateEmptyPage", new TupleException(
                                         new MessageInstance(m_ET0004,
                                                 containerId)));
                     }
-                    previouslySeenPageNumber = -1;
+                    rejected = null;
                 }
-                if (pageNumber != -1 && previouslySeenPageNumber == -1) {
-                    previouslySeenPageNumber = pageNumber;
-                }
-                spaceMapPage = spcursor.getCurrentSpaceMapPage().getPageId()
+                int spaceMapPage = spcursor.getCurrentSpaceMapPage().getPageId()
                         .getPageNumber();
                 /*
                  * Latch on space map page needs to be released before we
@@ -681,12 +661,15 @@ public class TupleManagerImpl extends BaseTransactionalModule implements
                  */
                 spcursor.unfixCurrentSpaceMapPage();
                 PageId pageId = new PageId(containerId, pageNumber);
-                bab = bufmgr.fixExclusive(pageId, false, -1, 0);
+                BufferAccessBlock bab = bufmgr.fixExclusive(pageId, false, -1, 0);
                 try {
                     reclaimDeletedTuples(trx, bab);
                     SlottedPage page = (SlottedPage) bab.getPage();
                     if (page.getFreeSpace() < requiredSpace) {
-                        pageNumber = -1;
+                        if (rejected == null) {
+                            rejected = new HashSet<>();
+                        }
+                        rejected.add(pageNumber);
                         continue;
                     }
                     FindPageResults results = new FindPageResults();
@@ -704,13 +687,6 @@ public class TupleManagerImpl extends BaseTransactionalModule implements
         } finally {
             spaceMgr.releaseSpaceCursor(spcursor);
         }
-        /*
-         * Should never reach here.
-         */
-        exceptionHandler.errorThrow(this.getClass(),
-                "locateEmptyPage", new TupleException(new MessageInstance(
-                        m_ET0009)));
-        return null;
     }
 
     /**
@@ -908,152 +884,42 @@ public class TupleManagerImpl extends BaseTransactionalModule implements
 
         /**
          * Allocates a new location for the tuple. If successful, the location
-         * will be exclusively latched upon return of this method.
+         * will be exclusively locked upon return of this method.
          * <p>
          * Sets {@link #location} if successful.
          * <p>
          * Before this method is called, bab must be set to the page where
          * insert should take place, and must be latched exclusively.
          */
-        boolean allocateTupleLocation() {
-            /*
-             * When this is called, the new page should have been fixed exclusively.
-             */
+        boolean allocateTupleLocation(int requiredSpace) {
             assert bab != null;
             assert bab.isLatchedExclusively();
-
-            int slotNumber = -1;
-            SlottedPage page = (SlottedPage) bab.getPage();
-            int pageNumber = page.getPageId().getPageNumber();
-
-            /*
-             * Following loops around trying to use a slot within the page
-             * that has been identified.
-             */
-            boolean done = false;
-            boolean mustRestart = false;
-            while (!done && !mustRestart) {
-
-                /*
-                 * Find a deleted slot or a new slot
-                 */
-                for (slotNumber = 0; slotNumber < page.getNumberOfSlots(); slotNumber++) {
-                    if (page.isSlotDeleted(slotNumber)) {
-                        break;
-                    }
+            while (true) {
+                SlottedPage page = (SlottedPage) bab.getPage();
+                int slot = 0;
+                while (slot < page.getNumberOfSlots() && !page.isSlotDeleted(slot)) {
+                    slot++;
                 }
-
-                /*
-                 * We have the tentative tuple id.
-                 */
-                location = new TupleId(page.getPageId(), slotNumber);
-                if (tuplemgr.log.isDebugEnabled()) {
-                    tuplemgr.log.debug(this.getClass(),
-                            "startInsert",
-                            "SIMPLEDBM-DEBUG: Tentative location for new tuple will be "
-                                    + location);
-                }
-
-                /*
-                 * Try to get a conditional lock on the proposed tuple id.
-                 */
-                boolean locked = false;
+                location = new TupleId(page.getPageId(), slot);
                 try {
                     trx.acquireLockNowait(location, LockMode.EXCLUSIVE,
                             LockDuration.COMMIT_DURATION);
-                    locked = true;
+                    return true;
                 } catch (LockException e) {
-                    if (tuplemgr.log.isDebugEnabled()) {
-                        tuplemgr.log.debug(this.getClass(),
-                                "startInsert",
-                                "SIMPLEDBM-DEBUG: Failed to obtain conditional lock on location "
-                                        + location);
-                    }
-                }
-
-                if (locked) {
-                    done = true;
-                } else {
-                    /*
-                     * Conditional lock failed. We need to get unconditional
-                     * lock, but before that we need to release latches.
-                     */
-                    // FIXME Test case needed
-                    Savepoint sp = trx.createSavepoint(false);
-                    Lsn lsn = page.getPageLsn();
-
+                    // Wait without retaining a lock on a tentative slot. A
+                    // competing inserter may take it or fill the entire page.
                     bab.unfix();
                     bab = null;
-
                     trx.acquireLock(location, LockMode.EXCLUSIVE,
-                            LockDuration.COMMIT_DURATION);
-
-                    PageId pageId = new PageId(containerId, pageNumber);
-                    bab = tuplemgr.bufmgr.fixExclusive(pageId, false, -1, 0);
-                    page = (SlottedPage) bab.getPage();
-                    if (!page.getPageLsn().equals(lsn)) {
-                        /*
-                         * Page has changed in the meantime. Can we still
-                         * continue with the insert?
-                         */
-                        if (page.getFreeSpace() >= overhead) {
-                            /*
-                             * There is still enough space in the page
-                             */
-                            if (slotNumber == page.getNumberOfSlots()
-                                    || page.isSlotDeleted(slotNumber)) {
-                                done = true;
-                            } else {
-                                /* 
-                                 * Slot has changed in the meantime.
-                                 * Release lock on previous slot and try another slot.
-                                 */
-                                trx.rollback(sp);
-                                if (tuplemgr.log.isDebugEnabled()) {
-                                    tuplemgr.log
-                                            .debug(
-                                                    this.getClass(),
-                                                    "startInsert",
-                                                    "SIMPLEDBM-DEBUG: Unable to continue insert of new tuple at "
-                                                            + location
-                                                            + " as page has changed in the meantime");
-                                }
-                                /*
-                                 * Will try again.
-                                 */
-                            }
-                        } else {
-                            /*
-                             * No more space in the page.
-                             */
-                            mustRestart = true;
-                        }
-                    } else {
-                        /*
-                         * Page hasn't changed, so we are still okay.
-                         */
-                        done = true;
-                    }
+                            LockDuration.INSTANT_DURATION);
                 }
-            }
-
-            if (mustRestart) {
-                /*
-                 * Cannot use the page or the slot originally identified due
-                 * to lack of space. Must restart the insert
-                 */
-                if (tuplemgr.log.isDebugEnabled()) {
-                    tuplemgr.log
-                            .debug(
-                                    this.getClass(),
-                                    "startInsert",
-                                    "SIMPLEDBM-DEBUG: Unable to continue insert of new tuple at "
-                                            + location
-                                            + " as page has changed in the meantime - Insert will be restarted");
+                bab = tuplemgr.bufmgr.fixExclusive(location.getPageId(), false, -1, 0);
+                if (((SlottedPage) bab.getPage()).getFreeSpace() < requiredSpace) {
+                    return false;
                 }
-                return false;
+                // The wait conferred no ownership. Choose a slot again and
+                // obtain the actual lock conditionally under the page latch.
             }
-            return true;
         }
 
         /**
@@ -1103,7 +969,7 @@ public class TupleManagerImpl extends BaseTransactionalModule implements
             }
 
             try {
-                if (!allocateTupleLocation()) {
+                if (!allocateTupleLocation(requiredSpace)) {
                     return false;
                 }
 
@@ -1787,19 +1653,7 @@ public class TupleManagerImpl extends BaseTransactionalModule implements
             if (currentLocation == null) {
                 return;
             }
-            IsolationMode isolation = trx.getIsolationMode();
-            if (isolation == IsolationMode.READ_COMMITTED
-                    || isolation == IsolationMode.CURSOR_STABILITY) {
-                LockMode held = trx.hasLock(currentLocation);
-                if (held == LockMode.SHARED || held == LockMode.UPDATE) {
-                    trx.releaseLock(currentLocation);
-                }
-            } else if (lockMode == LockMode.UPDATE
-                    && (isolation == IsolationMode.REPEATABLE_READ
-                            || isolation == IsolationMode.SERIALIZABLE)
-                    && trx.hasLock(currentLocation) == LockMode.UPDATE) {
-                trx.downgradeLock(currentLocation, LockMode.SHARED);
-            }
+            ScanLock.finish(trx, currentLocation, lockMode, false);
             currentLocation = null;
         }
 

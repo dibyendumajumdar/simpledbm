@@ -3587,6 +3587,18 @@ rationale for splitting the insert into two stages is to allow
 the client to perform other operations in between, such as creating
 Index keys.
 
+A candidate page can contain space advertised by an uncommitted
+delete. If reclamation leaves too little space, the search remembers
+the rejected page number. On a repeat it releases the map latch and
+extends the container. Rollback can remove the first candidate from
+the search, so any repeated rejection counts.
+
+The inserter requests an exclusive lock on the selected slot without
+waiting while the page is latched. On contention it releases the page
+and waits for an instant-duration exclusive request. It then checks
+space and chooses a slot again under the page latch. Only the final
+successful conditional request holds the location until commit.
+
 Tuple Segmentation
 ------------------
 If a tuple is too large to fit into one page, it is broken into
@@ -3626,9 +3638,12 @@ skips a committed deletion and returns the restored row after rollback.
 Advancing past a row, reaching EOF and closing the scan all end the
 current position. At READ_COMMITTED and CURSOR_STABILITY this releases
 the scan's shared or update lock. At REPEATABLE_READ and SERIALIZABLE
-the transaction retains shared locks and the scan downgrades unused
-update locks to shared. Writes retain exclusive locks until transaction
-end. Row locks alone cannot prevent phantom inserts.
+the transaction retains shared locks. Tuple and index scans can
+share a lock on the same row. The last updater to leave allows the
+lock to return to shared mode if any shared protection remains.
+A prior update lock held by the caller also keeps the row in update
+mode. Writes retain exclusive locks until transaction end. Row locks
+alone cannot prevent phantom inserts.
 
 Tuple Updates
 -------------

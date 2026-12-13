@@ -92,6 +92,7 @@ import org.simpledbm.rss.api.tx.TransactionalCursor;
 import org.simpledbm.rss.api.tx.TransactionalModuleRegistry;
 import org.simpledbm.rss.api.tx.Undoable;
 import org.simpledbm.rss.api.wal.Lsn;
+import org.simpledbm.rss.impl.tx.ScanLock;
 import org.w3c.dom.Document;
 import org.w3c.dom.NamedNodeMap;
 import org.w3c.dom.Node;
@@ -3809,20 +3810,7 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
                 return;
             }
             hasCurrentLock = false;
-            IsolationMode mode = trx.getIsolationMode();
-            Location row = currentKey.getLocation();
-            if (mode == IsolationMode.READ_COMMITTED
-                    || mode == IsolationMode.CURSOR_STABILITY
-                    || (isEof() && mode == IsolationMode.REPEATABLE_READ)) {
-                LockMode held = trx.hasLock(row);
-                if (held == LockMode.SHARED || held == LockMode.UPDATE) {
-                    trx.releaseLock(row);
-                }
-            } else if (lockMode == LockMode.UPDATE
-                    && (mode == IsolationMode.REPEATABLE_READ || mode == IsolationMode.SERIALIZABLE)
-                    && trx.hasLock(row) == LockMode.UPDATE) {
-                trx.downgradeLock(row, LockMode.SHARED);
-            }
+            ScanLock.finish(trx, currentKey.getLocation(), lockMode, isEof());
         }
 
         public final void fetchCompleted(boolean matched) {
