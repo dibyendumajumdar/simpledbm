@@ -95,8 +95,9 @@ mvn -B -o -f build/pom.xml -pl :simpledbm-rss -am test
   extension in the WAL review. Test recovery of existing logs produced
   by the earlier double-format path. The fixes preserve record layouts
   and cannot repair incorrect before images in existing WAL records.
-- During the tuple review, force a repeated candidate with uncommitted
-  deletes. The [index restart tests](im.md#restart-coverage) cover
+- The [tuple review](tuple.md) covers a repeated candidate with an
+  uncommitted delete in `testUncommittedDeleteForcesExtension`.
+  The [index restart tests](im.md#restart-coverage) cover
   interrupted reservations, releases and subsequent reuse. Merge and
   root contraction now include map release in the structural operation.
 - The container lock must exclude concurrent use during drop. ID reuse

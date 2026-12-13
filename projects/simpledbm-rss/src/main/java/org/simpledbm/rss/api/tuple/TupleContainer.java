@@ -73,6 +73,8 @@ public interface TupleContainer {
     /**
      * Updates the tuple at specified location replacing old contents with the
      * new tuple. Location is locked in exclusive mode.
+     * @throws TupleException if the slot is missing, deleted or a continuation
+     *         of another segment
      */
     void update(Transaction trx, Location location, Storable newTuple);
 

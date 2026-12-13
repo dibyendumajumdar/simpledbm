@@ -49,18 +49,23 @@ public interface TupleScan {
      * Attempts to position the scan cursor on the next available tuple. Tuple
      * will be locked in the mode specified when the scan was opened. If there
      * are no more tuples to be retrieved, this method will return false.
+     * The current row remains locked while the caller reads its segments.
+     * Advancing, including reaching EOF, or closing the scan releases the
+     * scan's row lock at READ_COMMITTED and CURSOR_STABILITY. At REPEATABLE_READ
+     * and SERIALIZABLE an update scan downgrades an unused update lock to
+     * shared. Exclusive locks acquired by writes remain until transaction end.
      */
     boolean fetchNext();
 
     /**
      * Retrieves the contents of the current tuple. Valid only after a call to
-     * {@link #fetchNext()}.
+     * {@link #fetchNext()} that returned true.
      */
     byte[] getCurrentTuple();
 
     /**
      * Returns the current tuple location. Valid only after a call to
-     * {@link #fetchNext()}.
+     * {@link #fetchNext()} that returned true.
      */
     Location getCurrentLocation();
 
@@ -70,8 +75,8 @@ public interface TupleScan {
     boolean isEof();
 
     /**
-     * Closes the scan and releases resources acquired for the scan. Note that
-     * locks obtained during the scan are not released here.
+     * Closes the scan and leaves the current row as described in
+     * {@link #fetchNext()}. Safe before the first fetch and after EOF.
      */
     void close();
 }

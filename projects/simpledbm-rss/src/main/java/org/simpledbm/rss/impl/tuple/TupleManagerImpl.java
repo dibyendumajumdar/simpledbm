@@ -702,20 +702,18 @@ public class TupleManagerImpl extends BaseTransactionalModule implements
                     reclaimDeletedTuples(trx, bab);
                     SlottedPage page = (SlottedPage) bab.getPage();
                     if (page.getFreeSpace() < requiredSpace) {
-                        // FIXME Test case needed
                         pageNumber = -1;
-                    } else {
-                        FindPageResults results = new FindPageResults();
-                        results.bab = bab;
-                        results.spaceMapPage = spaceMapPage;
-                        results.pageNumber = pageNumber;
-                        return results;
+                        continue;
                     }
+                    FindPageResults results = new FindPageResults();
+                    results.bab = bab;
+                    results.spaceMapPage = spaceMapPage;
+                    results.pageNumber = pageNumber;
+                    bab = null; // The caller now owns the fixed page.
+                    return results;
                 } finally {
-                    if (pageNumber == -1) {
-                        // FIXME Test case needed
+                    if (bab != null) {
                         bab.unfix();
-                        bab = null;
                     }
                 }
             }
@@ -1414,6 +1412,15 @@ public class TupleManagerImpl extends BaseTransactionalModule implements
             this.containerId = containerId;
         }
 
+        private SlottedPage validateLocation(Page page, TupleId id) {
+            if (!(page instanceof SlottedPage dataPage)
+                    || !TupleHelper.isLiveTuple(dataPage, id.getSlotNumber())) {
+                tuplemgr.exceptionHandler.errorThrow(getClass(), "validateLocation",
+                        new TupleException(new MessageInstance(m_ET0005, id)));
+            }
+            return (SlottedPage) page;
+        }
+
         public TupleInserter insert(Transaction trx, Storable tuple) {
             TupleInserterImpl inserter = new TupleInserterImpl(this, trx,
                     tuple, false);
@@ -1463,21 +1470,9 @@ public class TupleManagerImpl extends BaseTransactionalModule implements
                 BufferAccessBlock bab = bufmgr.fixExclusive(pageid, false, -1,
                         0);
                 try {
-                    SlottedPage page = (SlottedPage) bab.getPage();
-
-                    if (!validated) {
-                        if (page.getNumberOfSlots() <= slotNumber
-                                || page.isSlotDeleted(slotNumber)
-                                || TupleHelper.isDeleted(page, slotNumber)
-                                || (TupleHelper.isSegmented(page, slotNumber) && !TupleHelper
-                                        .isFirstSegment(page, slotNumber))) {
-                            tuplemgr.exceptionHandler.errorThrow(this
-                                    .getClass(), "doDelete",
-                                    new TupleException(new MessageInstance(
-                                            m_ET0005, location)));
-                        }
-                        validated = true;
-                    }
+                    SlottedPage page = validated ? (SlottedPage) bab.getPage()
+                            : validateLocation(bab.getPage(), tupleid);
+                    validated = true;
 
                     UndoableReplaceSegmentLink logrec = new UndoableReplaceSegmentLink(
                             TupleManagerImpl.MODULE_ID,
@@ -1564,21 +1559,9 @@ public class TupleManagerImpl extends BaseTransactionalModule implements
                 int nextSlot = -1;
                 BufferAccessBlock bab = bufmgr.fixShared(pageid, 0);
                 try {
-                    SlottedPage page = (SlottedPage) bab.getPage();
-
-                    if (!validated) {
-                        if (page.getNumberOfSlots() <= slotNumber
-                                || page.isSlotDeleted(slotNumber)
-                                || TupleHelper.isDeleted(page, slotNumber)
-                                || (TupleHelper.isSegmented(page, slotNumber) && !TupleHelper
-                                        .isFirstSegment(page, slotNumber))) {
-                            tuplemgr.exceptionHandler.errorThrow(this
-                                    .getClass(), "doRead",
-                                    new TupleException(new MessageInstance(
-                                            m_ET0005, location)));
-                        }
-                        validated = true;
-                    }
+                    SlottedPage page = validated ? (SlottedPage) bab.getPage()
+                            : validateLocation(bab.getPage(), tupleid);
+                    validated = true;
                     TupleSegment ts = (TupleSegment) page.get(slotNumber,
                             new TupleSegment.TupleSegmentFactory());
 
@@ -1630,7 +1613,7 @@ public class TupleManagerImpl extends BaseTransactionalModule implements
 
             if (location.getContainerId() != containerId) {
                 tuplemgr.exceptionHandler.errorThrow(this.getClass(),
-                        "doRead", new TupleException(new MessageInstance(
+                        "doUpdate", new TupleException(new MessageInstance(
                                 m_ET0005, location)));
             }
 
@@ -1655,13 +1638,17 @@ public class TupleManagerImpl extends BaseTransactionalModule implements
             int prevPage = -1;
             int prevSlot = -1;
 
-            while (remaining > 0) {
+            while (segno == 0 || remaining > 0) {
                 int nextPage = -1;
                 int nextSlot = -1;
                 BufferAccessBlock bab = bufmgr.fixExclusive(pageid, false, -1,
                         0);
                 try {
-                    SlottedPage page = (SlottedPage) bab.getPage();
+                    SlottedPage page = segno == 0 ? validateLocation(bab.getPage(), tupleid)
+                            : (SlottedPage) bab.getPage();
+                    if (remaining == 0) {
+                        return;
+                    }
 
                     TupleSegment ts = (TupleSegment) page.get(slotNumber,
                             new TupleSegment.TupleSegmentFactory());
@@ -1675,7 +1662,6 @@ public class TupleManagerImpl extends BaseTransactionalModule implements
 
                     int copySize = segmentSize;
                     if (copySize > remaining) {
-                        // FIXME Test case needed
                         copySize = remaining;
                     }
 
@@ -1788,8 +1774,6 @@ public class TupleManagerImpl extends BaseTransactionalModule implements
          */
         Location currentLocation = null;
 
-        Location previousLocation = null;
-
         /**
          * Initializes the scan.
          */
@@ -1809,52 +1793,30 @@ public class TupleManagerImpl extends BaseTransactionalModule implements
         }
 
         public boolean fetchNext() {
-            if (previousLocation != null) {
-                if (trx.getIsolationMode() == IsolationMode.CURSOR_STABILITY) {
-                    LockMode lockMode = trx.hasLock(previousLocation);
-                    if (lockMode == LockMode.SHARED
-                            || lockMode == LockMode.UPDATE) {
-                        if (tuplemgr.log.isDebugEnabled()) {
-                            tuplemgr.log.debug(this.getClass(),
-                                    "fetchNext",
-                                    "SIMPLEDBM-DEBUG: Releasing lock on previous row "
-                                            + previousLocation);
-                        }
-                        trx.releaseLock(previousLocation);
-                    }
-                } else if ((trx.getIsolationMode() == IsolationMode.REPEATABLE_READ || trx
-                        .getIsolationMode() == IsolationMode.SERIALIZABLE)
-                        && lockMode == LockMode.UPDATE) {
-                    /*
-                     * This is an update mode cursor.
-                     * In RR/SR mode, we need to downgrade UPDATE mode lock to SHARED lock when the cursor moves
-                     * to the next row.
-                     */
-                    LockMode lockMode = trx.hasLock(previousLocation);
-                    if (lockMode == LockMode.UPDATE) {
-                        if (tuplemgr.log.isDebugEnabled()) {
-                            tuplemgr.log.debug(this.getClass(),
-                                    "fetchNext",
-                                    "SIMPLEDBM-DEBUG: Downgrading lock on previous row "
-                                            + previousLocation + " to "
-                                            + LockMode.SHARED);
-                        }
-                        trx.downgradeLock(previousLocation, LockMode.SHARED);
-                    }
-                }
-            }
-            boolean result = doFetchNext();
-            if (!isEof() && currentLocation != null) {
-                if (trx.getIsolationMode() == IsolationMode.READ_COMMITTED) {
-                    LockMode lockMode = trx.hasLock(currentLocation);
-                    if (lockMode == LockMode.SHARED
-                            || lockMode == LockMode.UPDATE) {
-                        trx.releaseLock(currentLocation);
-                    }
-                }
-            }
+            leaveCurrentRow();
+            return doFetchNext();
+        }
 
-            return result;
+        // getCurrentTuple() reads the segment chain after fetchNext returns.
+        // Keep the row protected until the caller advances or closes the scan.
+        private void leaveCurrentRow() {
+            if (currentLocation == null) {
+                return;
+            }
+            IsolationMode isolation = trx.getIsolationMode();
+            if (isolation == IsolationMode.READ_COMMITTED
+                    || isolation == IsolationMode.CURSOR_STABILITY) {
+                LockMode held = trx.hasLock(currentLocation);
+                if (held == LockMode.SHARED || held == LockMode.UPDATE) {
+                    trx.releaseLock(currentLocation);
+                }
+            } else if (lockMode == LockMode.UPDATE
+                    && (isolation == IsolationMode.REPEATABLE_READ
+                            || isolation == IsolationMode.SERIALIZABLE)
+                    && trx.hasLock(currentLocation) == LockMode.UPDATE) {
+                trx.downgradeLock(currentLocation, LockMode.SHARED);
+            }
+            currentLocation = null;
         }
 
         /**
@@ -1865,7 +1827,6 @@ public class TupleManagerImpl extends BaseTransactionalModule implements
                 /*
                  * Already hit EOF.
                  */
-                // FIXME Test case needed
                 return false;
             }
             initScan();
@@ -1882,7 +1843,6 @@ public class TupleManagerImpl extends BaseTransactionalModule implements
             } else {
                 state = FIND_NEXT_SLOT;
             }
-            Lsn savedPageLsn = null;
             while (state != LOCK_GRANTED) {
                 if (state == FETCH_NEXT_PAGE) {
                     if (spaceScan.fetchNext()) {
@@ -1961,10 +1921,9 @@ public class TupleManagerImpl extends BaseTransactionalModule implements
                                         state = SLOT_FOUND;
                                     }
                                 }
-                                savedPageLsn = page.getPageLsn();
                                 break;
                             }
-                            if (currentSlot == page.getNumberOfSlots()) {
+                            if (currentSlot >= page.getNumberOfSlots()) {
                                 state = FETCH_NEXT_PAGE;
                             }
                         } else {
@@ -1978,52 +1937,27 @@ public class TupleManagerImpl extends BaseTransactionalModule implements
                     /*
                      * We have found a potential slot; this must be locked.
                      */
-                    Savepoint sp = trx.createSavepoint(false);
-                    //System.err.println("Found slot " + nextLocation + " is locked, so waiting");
                     trx.acquireLock(nextLocation, lockMode,
                             LockDuration.MANUAL_DURATION);
-                    state = LOCK_GRANTED;
-                    /*
-                     * Since we released the page latch before acquiring the lock, we
-                     * need to double check that the locked tuple is still eligible.
-                     */
+                    // Committing a logical delete releases its lock without
+                    // changing the page LSN. Always recheck after a wait.
                     BufferAccessBlock bab = tupleContainer.tuplemgr.bufmgr
                             .fixShared(new PageId(tupleContainer.containerId,
                                     currentPage), 0);
                     try {
                         SlottedPage page = (SlottedPage) bab.getPage();
-                        if (!savedPageLsn.equals(page.getPageLsn())) {
-                            if (page.isSlotDeleted(currentSlot)
-                                    || (TupleHelper.isSegmented(page,
-                                            currentSlot) && !TupleHelper
-                                            .isFirstSegment(page, currentSlot))
-                                    || TupleHelper.isDeleted(page, currentSlot)) {
-                                //System.err.println("Found slot " + nextLocation + " is no longer valid");
-                                /*
-                                 * The tuple is no longer valid, so we release the lock on the tuple
-                                 * and start the search again.
-                                 */
-                                if (tuplemgr.log.isDebugEnabled()) {
-                                    tuplemgr.log
-                                            .debug(
-                                                    this.getClass(),
-                                                    "doFetchNext",
-                                                    "SIMPLEDBM-DEBUG: The tuple at location "
-                                                            + nextLocation
-                                                            + " is no longer valid, hence it will be skipped and the cusror repositioned");
-                                }
-                                trx.rollback(sp);
-                                state = FIND_NEXT_SLOT;
-                            }
-                        }
+                        state = TupleHelper.isLiveTuple(page, currentSlot)
+                                ? LOCK_GRANTED : FIND_NEXT_SLOT;
                     } finally {
                         bab.unfix();
+                    }
+                    if (state == FIND_NEXT_SLOT) {
+                        trx.releaseLock(nextLocation);
                     }
                 }
             }
             if (!eof) {
                 assert nextLocation != null;
-                previousLocation = currentLocation;
                 currentLocation = nextLocation;
             }
             return !eof;
@@ -2045,26 +1979,12 @@ public class TupleManagerImpl extends BaseTransactionalModule implements
         }
 
         public void close() {
-            if (!isEof() && currentLocation != null) {
-                if (trx.getIsolationMode() == IsolationMode.READ_COMMITTED
-                        || trx.getIsolationMode() == IsolationMode.CURSOR_STABILITY) {
-                    LockMode lockMode = trx.hasLock(currentLocation);
-                    if (lockMode == LockMode.SHARED
-                            || lockMode == LockMode.UPDATE) {
-                        if (tuplemgr.log.isDebugEnabled()) {
-                            tuplemgr.log
-                                    .debug(
-                                            this.getClass(),
-                                            "close",
-                                            "SIMPLEDBM-DEBUG: Releasing lock on current row "
-                                                    + currentLocation
-                                                    + " because isolation mode = CS or RC or (RR and EOF) and mode = SHARED or UPDATE");
-                        }
-                        trx.releaseLock(currentLocation);
-                    }
-                }
+            leaveCurrentRow();
+            eof = true;
+            if (spaceScan != null) {
+                spaceScan.close();
+                spaceScan = null;
             }
-            spaceScan.close();
         }
 
     }
@@ -2197,6 +2117,12 @@ public class TupleManagerImpl extends BaseTransactionalModule implements
          * If set, indicates that this tuple is marked for deletion.
          */
         static int TUPLE_DELETED = 8;
+
+        static boolean isLiveTuple(SlottedPage page, int slot) {
+            return slot >= 0 && slot < page.getNumberOfSlots()
+                    && !page.isSlotDeleted(slot) && !isDeleted(page, slot)
+                    && (!isSegmented(page, slot) || isFirstSegment(page, slot));
+        }
 
         /**
          * Checks whether a particular slot is marked as a tuple segment.

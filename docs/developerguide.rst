@@ -3614,8 +3614,29 @@ removed.
 
 If the delete is undone, the links are restored.
 
+Tuple Scans
+-----------
+A scan locks the tuple's starting slot. The caller reads the segment
+chain after ``fetchNext()`` returns, so the row lock must cover that
+read. When a lock request would block, the scan releases the page
+latch, waits for the row lock and checks the slot again under the
+latch. A delete can commit without changing the page LSN. The scan
+skips a committed deletion and returns the restored row after rollback.
+
+Advancing past a row, reaching EOF and closing the scan all end the
+current position. At READ_COMMITTED and CURSOR_STABILITY this releases
+the scan's shared or update lock. At REPEATABLE_READ and SERIALIZABLE
+the transaction retains shared locks and the scan downgrades unused
+update locks to shared. Writes retain exclusive locks until transaction
+end. Row locks alone cannot prevent phantom inserts.
+
 Tuple Updates
 -------------
+Reads, updates and deletes require a live starting slot. A continuation
+segment belongs to the row locked through its first segment. A logical
+delete can repurpose its links, so the update must check the starting
+slot before it follows any links or logs a change.
+
 When tuples are updated, existing segments are updated with new data. If the 
 new tuple is longer than the old tuple, then additional segments are added. 
 The ``TupleInserter#completeInsert()`` interface is reused for this purpose. 

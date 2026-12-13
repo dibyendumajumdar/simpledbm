@@ -35,14 +35,21 @@
  */
 package org.simpledbm.rss.impl.tuple;
 
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertThrows;
+
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Properties;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 
 import junit.framework.Test;
 import junit.framework.TestSuite;
+import org.simpledbm.common.api.locking.LockMode;
 import org.simpledbm.common.api.platform.Platform;
 import org.simpledbm.common.api.registry.ObjectRegistry;
 import org.simpledbm.common.api.registry.Storable;
@@ -50,6 +57,7 @@ import org.simpledbm.common.api.tx.IsolationMode;
 import org.simpledbm.common.impl.registry.ObjectRegistryImpl;
 import org.simpledbm.common.util.ByteString;
 import org.simpledbm.junit.BaseTestCase;
+import org.simpledbm.rss.api.bm.BufferAccessBlock;
 import org.simpledbm.rss.api.bm.BufferManager;
 import org.simpledbm.rss.api.fsm.FreeSpaceManager;
 import org.simpledbm.rss.api.latch.LatchFactory;
@@ -60,17 +68,18 @@ import org.simpledbm.rss.api.locking.util.LockAdaptor;
 import org.simpledbm.rss.api.pm.Page;
 import org.simpledbm.rss.api.pm.PageId;
 import org.simpledbm.rss.api.pm.PageManager;
+import org.simpledbm.rss.api.sp.SlottedPage;
 import org.simpledbm.rss.api.sp.SlottedPageManager;
 import org.simpledbm.rss.api.st.StorageContainer;
 import org.simpledbm.rss.api.st.StorageContainerFactory;
 import org.simpledbm.rss.api.st.StorageManager;
 import org.simpledbm.rss.api.tuple.TupleContainer;
+import org.simpledbm.rss.api.tuple.TupleException;
 import org.simpledbm.rss.api.tuple.TupleInserter;
 import org.simpledbm.rss.api.tuple.TupleManager;
 import org.simpledbm.rss.api.tuple.TupleScan;
 import org.simpledbm.rss.api.tx.LoggableFactory;
 import org.simpledbm.rss.api.tx.Transaction;
-import org.simpledbm.rss.api.tx.TransactionException;
 import org.simpledbm.rss.api.tx.TransactionalModuleRegistry;
 import org.simpledbm.rss.api.wal.LogManager;
 import org.simpledbm.rss.impl.bm.BufferManagerImpl;
@@ -78,11 +87,13 @@ import org.simpledbm.rss.impl.fsm.FreeSpaceManagerImpl;
 import org.simpledbm.rss.impl.im.btree.BTreeIndexManagerImpl;
 import org.simpledbm.rss.impl.latch.LatchFactoryImpl;
 import org.simpledbm.rss.impl.locking.LockManagerFactoryImpl;
+import org.simpledbm.rss.impl.locking.LockManagerImpl;
 import org.simpledbm.rss.impl.locking.util.DefaultLockAdaptor;
 import org.simpledbm.rss.impl.pm.PageManagerImpl;
 import org.simpledbm.rss.impl.sp.SlottedPageManagerImpl;
 import org.simpledbm.rss.impl.st.FileStorageContainerFactory;
 import org.simpledbm.rss.impl.st.StorageManagerImpl;
+import org.simpledbm.rss.impl.tuple.TupleManagerImpl.TupleSegment;
 import org.simpledbm.rss.impl.tx.LoggableFactoryImpl;
 import org.simpledbm.rss.impl.tx.TransactionManagerImpl;
 import org.simpledbm.rss.impl.tx.TransactionalModuleRegistryImpl;
@@ -118,35 +129,276 @@ public class TestTupleManager extends BaseTestCase {
 
     /**
      * Initialize the test harness. New log is created, and the test container
-     * initialized. The container is allocated an extent of 64 pages which ought
-     * to be large enough for all the test cases.
+     * initialized for the ordered test cases.
      */
     public void testCase1() throws Exception {
 
         final TupleDB db = new TupleDB(platform, getLogProperties(), true);
 
         try {
-            StorageContainer sc = db.storageFactory.create("dual");
-            db.storageManager.register(0, sc);
-            Page page = db.pageFactory.getInstance(db.pageFactory
-                    .getRawPageType(), new PageId(0, 0));
-            db.pageFactory.store(page);
-
-            db.trxmgr.start();
-            Transaction trx = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
-            boolean success = false;
-            try {
-                db.tuplemgr.createTupleContainer(trx, "testctr.dat", 1, 20);
-                success = true;
-            } finally {
-                if (success)
-                    trx.commit();
-                else
-                    trx.abort();
-            }
-            db.trxmgr.checkpoint();
+            initialize(db);
         } finally {
             db.shutdown();
+        }
+    }
+
+    private void initialize(TupleDB db) throws Exception {
+        StorageContainer sc = db.storageFactory.create("dual");
+        db.storageManager.register(0, sc);
+        Page page = db.pageFactory.getInstance(db.pageFactory
+                .getRawPageType(), new PageId(0, 0));
+        db.pageFactory.store(page);
+        db.trxmgr.start();
+        Transaction trx = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+        boolean success = false;
+        try {
+            db.tuplemgr.createTupleContainer(trx, "testctr.dat", 1, 20);
+            success = true;
+        } finally {
+            if (success)
+                trx.commit();
+            else
+                trx.abort();
+        }
+        db.trxmgr.checkpoint();
+    }
+
+    private TupleDB newDatabase() throws Exception {
+        Properties props = getLogProperties();
+        props.setProperty("storage.basePath", "testdata/TestTupleManager-" + getName());
+        TupleDB db = new TupleDB(platform, props, true);
+        try {
+            initialize(db);
+            return db;
+        } catch (Exception | Error failure) {
+            db.shutdown();
+            throw failure;
+        }
+    }
+
+    private Location insert(Transaction trx, TupleContainer container, int length) {
+        TupleInserter insert = container.insert(trx, new StringTuple("sample", length));
+        insert.completeInsert();
+        return insert.getLocation();
+    }
+
+    public void testUpdateDeletedTuple() throws Exception {
+        try (TupleDB db = newDatabase()) {
+            Transaction trx = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            try {
+                TupleContainer container = db.tuplemgr.getTupleContainer(trx, 1);
+                Location id = insert(trx, container, 32);
+                container.delete(trx, id);
+                assertThrows(TupleException.class,
+                        () -> container.update(trx, id, new StringTuple("larger", 16524)));
+                assertThrows(TupleException.class, () -> container.read(id));
+            } finally {
+                trx.abort();
+            }
+        }
+    }
+
+    public void testSegmentedUpdateRollback() throws Exception {
+        try (TupleDB db = newDatabase()) {
+            Transaction trx = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            TupleContainer rows = db.tuplemgr.getTupleContainer(trx, 1);
+            byte[] original = new byte[16524];
+            for (int n = 0; n < original.length; n++) {
+                original[n] = (byte) (n * 31);
+            }
+            TupleInserter insert = rows.insert(trx, new StringTuple(original));
+            insert.completeInsert();
+            TupleId id = (TupleId) insert.getLocation();
+            byte[] before = rows.read(id);
+            assertArrayEquals(original, Arrays.copyOfRange(before, 2, before.length));
+            trx.commit();
+
+            Transaction writer = db.trxmgr.begin(IsolationMode.READ_COMMITTED);
+            try {
+                TupleContainer container = db.tuplemgr.getTupleContainer(writer, 1);
+                TupleScan scan = container.openScan(writer, true);
+                assertTrue(scan.fetchNext());
+                assertEquals(id, scan.getCurrentLocation());
+                TupleId continuation;
+                BufferAccessBlock block = db.bufmgr.fixShared(id.getPageId(), 0);
+                try {
+                    SlottedPage page = (SlottedPage) block.getPage();
+                    TupleSegment head = (TupleSegment) page.get(id.getSlotNumber(),
+                            new TupleSegment.TupleSegmentFactory());
+                    continuation = new TupleId(new PageId(1, head.nextPageNumber),
+                            head.nextSlotNumber);
+                } finally {
+                    block.unfix();
+                }
+                StringTuple small = new StringTuple("short", 32);
+                for (TupleId invalid : new TupleId[] { continuation,
+                        new TupleId(id.getPageId(), -1), new TupleId(id.getPageId(), 999) }) {
+                    assertThrows(TupleException.class, () -> container.update(writer, invalid, small));
+                }
+                assertArrayEquals(before, scan.getCurrentTuple());
+                container.update(writer, id, small);
+                // The API permits padding after the serialized value.
+                assertEquals("short", new StringTuple(ByteBuffer.wrap(scan.getCurrentTuple())).toString());
+                container.update(writer, id, new StringTuple("grown", 26000));
+                assertEquals(26002, scan.getCurrentTuple().length);
+                assertFalse(scan.fetchNext());
+                scan.close();
+                assertEquals(LockMode.EXCLUSIVE, writer.hasLock(id));
+            } finally {
+                writer.abort();
+            }
+
+            Transaction reader = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            try {
+                TupleScan scan = db.tuplemgr.getTupleContainer(reader, 1).openScan(reader, false);
+                assertTrue(scan.fetchNext());
+                assertEquals(id, scan.getCurrentLocation());
+                assertArrayEquals(before, scan.getCurrentTuple());
+                assertFalse(scan.fetchNext());
+                scan.close();
+            } finally {
+                reader.abort();
+            }
+        }
+    }
+
+    public void testUncommittedDeleteForcesExtension() throws Exception {
+        try (TupleDB db = newDatabase()) {
+            Transaction setup = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            TupleContainer rows = db.tuplemgr.getTupleContainer(setup, 1);
+            // Pages 0 and 1 hold the header and map. Fill all 18 data pages.
+            Location first = insert(setup, rows, 7000);
+            for (int page = 3; page < 20; page++) {
+                assertEquals(page, insert(setup, rows, 7000).getX());
+            }
+            setup.commit();
+
+            Transaction deleting = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            try {
+                db.tuplemgr.getTupleContainer(deleting, 1).delete(deleting, first);
+                // The only candidate is still locked. On seeing it again
+                // the allocator must drop the map latch before extending.
+                Transaction inserting = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+                try {
+                    TupleContainer container = db.tuplemgr.getTupleContainer(inserting, 1);
+                    Location added = insert(inserting, container, 4000);
+                    assertTrue(added.getX() >= 20);
+                    assertEquals(4002, container.read(added).length);
+                } finally {
+                    inserting.abort();
+                }
+            } finally {
+                deleting.abort();
+            }
+            Transaction reader = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            try {
+                TupleScan scan = db.tuplemgr.getTupleContainer(reader, 1).openScan(reader, false);
+                int count = 0;
+                while (scan.fetchNext()) {
+                    assertEquals(7002, scan.getCurrentTuple().length);
+                    count++;
+                }
+                scan.close();
+                assertEquals(18, count);
+            } finally {
+                reader.abort();
+            }
+        }
+    }
+
+    public void testScanLocks() throws Exception {
+        try (TupleDB db = newDatabase()) {
+            Transaction writer = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            TupleContainer container = db.tuplemgr.getTupleContainer(writer, 1);
+            Location first = insert(writer, container, 32);
+            Location second = insert(writer, container, 16524);
+            writer.commit();
+            for (IsolationMode mode : new IsolationMode[] { IsolationMode.READ_COMMITTED,
+                    IsolationMode.CURSOR_STABILITY, IsolationMode.REPEATABLE_READ,
+                    IsolationMode.SERIALIZABLE }) {
+                Transaction trx = db.trxmgr.begin(mode);
+                try {
+                    TupleContainer rows = db.tuplemgr.getTupleContainer(trx, 1);
+                    TupleScan scan = rows.openScan(trx, true);
+                    LockMode after = mode == IsolationMode.READ_COMMITTED
+                            || mode == IsolationMode.CURSOR_STABILITY ? LockMode.NONE : LockMode.SHARED;
+                    assertTrue(scan.fetchNext());
+                    assertEquals(first, scan.getCurrentLocation());
+                    assertEquals(mode.toString(), LockMode.UPDATE, trx.hasLock(first));
+                    assertTrue(scan.fetchNext());
+                    assertEquals(after, trx.hasLock(first));
+                    assertEquals(LockMode.UPDATE, trx.hasLock(second));
+                    assertFalse(scan.fetchNext());
+                    assertEquals(after, trx.hasLock(second));
+                    assertNull(scan.getCurrentLocation());
+                    assertFalse(scan.fetchNext());
+                    scan.close();
+                    scan = rows.openScan(trx, false);
+                    assertTrue(scan.fetchNext());
+                    scan.close();
+                    assertEquals(after, trx.hasLock(first));
+                    rows.openScan(trx, false).close();
+                } finally {
+                    trx.abort();
+                }
+            }
+        }
+    }
+
+    // Release the writer only once the scanner queues for this row.
+    private FutureTask<Void> finishOnScanWait(TupleDB db, Transaction writer,
+            Location id, boolean commit) {
+        CountDownLatch waiting = new CountDownLatch(1);
+        ((LockManagerImpl) db.lockmgr).addLockEventListener((owner, resource, mode) -> {
+            if (id.equals(resource) && mode == LockMode.SHARED) {
+                waiting.countDown();
+            }
+        });
+        FutureTask<Void> task = new FutureTask<>(() -> {
+            if (!waiting.await(10, TimeUnit.SECONDS)) {
+                writer.abort();
+                fail("Scanner did not wait for " + id);
+            }
+            if (commit) {
+                writer.commit();
+            } else {
+                writer.abort();
+            }
+            return null;
+        });
+        new Thread(task, "tuple-writer").start();
+        return task;
+    }
+
+    public void testScanWaitsForDelete() throws Exception {
+        try (TupleDB db = newDatabase()) {
+            Transaction setup = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            TupleContainer container = db.tuplemgr.getTupleContainer(setup, 1);
+            Location first = insert(setup, container, 32);
+            Location second = insert(setup, container, 32);
+            setup.commit();
+            for (boolean commit : new boolean[] { false, true }) {
+                Transaction writer = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+                db.tuplemgr.getTupleContainer(writer, 1).delete(writer, first);
+                Transaction reader = db.trxmgr.begin(IsolationMode.READ_COMMITTED);
+                TupleScan scan = db.tuplemgr.getTupleContainer(reader, 1).openScan(reader, false);
+                FutureTask<Void> task = finishOnScanWait(db, writer, first, commit);
+                try {
+                    assertTrue(scan.fetchNext());
+                    task.get(15, TimeUnit.SECONDS);
+                    if (!commit) {
+                        assertEquals(first, scan.getCurrentLocation());
+                        assertTrue(scan.fetchNext());
+                    }
+                    assertEquals(second, scan.getCurrentLocation());
+                    assertEquals(LockMode.NONE, reader.hasLock(first));
+                    assertFalse(scan.fetchNext());
+                } finally {
+                    scan.close();
+                    reader.abort();
+                    ((LockManagerImpl) db.lockmgr).clearLockEventListeners();
+                }
+            }
         }
     }
 
@@ -238,60 +490,11 @@ public class TestTupleManager extends BaseTestCase {
         }
     }
 
-    Location location = null;
-
-    /**
-     * This test case uses two threads. The first thread creates a new tuple.
-     * The second thread starts a scan and should wait for the first thread to
-     * commit or abort. The first thread aborts and the second thread completes
-     * the scan.
-     */
     void doTestCase4(final boolean commit) throws Exception {
-
-        final TupleDB db = new TupleDB(platform, getLogProperties(), false);
-
-        try {
+        try (TupleDB db = new TupleDB(platform, getLogProperties(), false)) {
             db.trxmgr.start();
-
-            Thread thr = new Thread(new Runnable() {
-                public void run() {
-                    Transaction trx = db.trxmgr
-                            .begin(IsolationMode.SERIALIZABLE);
-                    TupleContainer tcont = db.tuplemgr
-                            .getTupleContainer(trx, 1);
-                    try {
-                        StringTuple t = new StringTuple();
-                        t.parseString("sample", 10000);
-                        TupleInserter inserter = tcont.insert(trx, t);
-                        inserter.getLocation();
-                        inserter.completeInsert();
-                        System.err
-                                .println("Inserted new tuple - going to sleep");
-                        Thread.sleep(1000);
-                    } catch (Exception e) {
-                        e.printStackTrace();
-                    } finally {
-                        if (trx != null) {
-                            try {
-                                if (!commit) {
-                                    System.err.println("Aborting tuple insert");
-                                    trx.abort();
-                                } else {
-                                    System.err
-                                            .println("Committing tuple insert");
-                                    trx.commit();
-                                }
-                            } catch (TransactionException e) {
-                                e.printStackTrace();
-                            }
-                        }
-                    }
-                }
-            });
-
-            /*
-             * First insert a few rows.
-             */
+            Transaction writer = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            Location id = insert(writer, db.tuplemgr.getTupleContainer(writer, 1), 10000);
             int[] tlens;
             if (commit) {
                 tlens = new int[] { 18000, 15, 95, 138, 516, 1700, 4500, 13000,
@@ -303,8 +506,7 @@ public class TestTupleManager extends BaseTestCase {
             TupleContainer tcont = db.tuplemgr.getTupleContainer(trx, 1);
             TupleScan scan = tcont.openScan(trx, false);
 
-            thr.start();
-            Thread.sleep(100);
+            FutureTask<Void> task = finishOnScanWait(db, writer, id, commit);
 
             int i = 0;
             while (scan.fetchNext()) {
@@ -315,21 +517,14 @@ public class TestTupleManager extends BaseTestCase {
                 StringTuple t = new StringTuple(bb);
                 System.err.println("Location=" + scan.getCurrentLocation()
                         + ", tupleData=[" + t.toString() + "]");
-                if (location == null && i > (tlens.length / 2)) {
-                    location = scan.getCurrentLocation();
-                }
                 i++;
-                System.err.println("Fetching next tuple");
             }
-            System.err.println("Scan completed");
+            task.get(15, TimeUnit.SECONDS);
+            assertEquals(tlens.length, i);
+            scan.close();
             assertEquals(1, ((TransactionManagerImpl.TransactionImpl) trx)
                     .countLocks());
             trx.commit();
-
-            thr.join(2000);
-            assertTrue(!thr.isAlive());
-        } finally {
-            db.shutdown();
         }
     }
 
@@ -458,7 +653,7 @@ public class TestTupleManager extends BaseTestCase {
             int i = 0;
             while (scan.fetchNext()) {
                 byte[] data = scan.getCurrentTuple();
-                location = scan.getCurrentLocation();
+                Location location = scan.getCurrentLocation();
                 System.err.println("len=" + data.length);
                 assertTrue(map.get(location) != null);
                 assertEquals(new Integer(data.length), lens.get(i));
@@ -493,7 +688,7 @@ public class TestTupleManager extends BaseTestCase {
             i = 0;
             while (scan.fetchNext()) {
                 byte[] data = scan.getCurrentTuple();
-                location = scan.getCurrentLocation();
+                Location location = scan.getCurrentLocation();
                 System.err.println("Tuple " + location + ", length="
                         + data.length);
                 assertTrue(map.get(location) != null);
@@ -581,7 +776,7 @@ public class TestTupleManager extends BaseTestCase {
         }
     }
 
-    public static class TupleDB {
+    public static class TupleDB implements AutoCloseable {
         final Platform platform;
         final LogFactoryImpl logFactory;
         final ObjectRegistry objectFactory;
@@ -644,6 +839,10 @@ public class TestTupleManager extends BaseTestCase {
                     pageFactory, lockAdaptor, props);
         }
 
+        public void close() {
+            shutdown();
+        }
+
         public void shutdown() {
             trxmgr.shutdown();
             bufmgr.shutdown();
@@ -661,6 +860,11 @@ public class TestTupleManager extends BaseTestCase {
         suite.addTest(new TestTupleManager("testCase5"));
         suite.addTest(new TestTupleManager("testCase6"));
         suite.addTest(new TestTupleManager("testCase7"));
+        suite.addTest(new TestTupleManager("testUpdateDeletedTuple"));
+        suite.addTest(new TestTupleManager("testScanLocks"));
+        suite.addTest(new TestTupleManager("testScanWaitsForDelete"));
+        suite.addTest(new TestTupleManager("testSegmentedUpdateRollback"));
+        suite.addTest(new TestTupleManager("testUncommittedDeleteForcesExtension"));
         return suite;
     }
 

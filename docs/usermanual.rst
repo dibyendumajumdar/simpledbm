@@ -793,25 +793,31 @@ a ``Storable`` wrapper for ``String`` objects.::
 Reading tuples
 ==============
 
-In order to read tuples, you must open a scan. A scan is a mechanism
-for accessing tuples one by one. You can open Index Scans (described
-in next chapter) or Tuple Scans. A Tuple Scan directly scans a
-TupleContainer.  Compared to index scans, tuple scans are unordered,
-and do not support Serializable or Repeatable Read lock modes. Another
-limitation at present is that tuple scans do not save their state
-during savepoints, and therefore cannot restore their state in the event of
-a rollback to a savepoint.::
+A tuple scan visits rows in a container in no guaranteed order. An
+index scan, described in the next chapter, follows index order.
+Tuple scans lock individual rows. They cannot prevent phantom inserts
+because they do not lock key ranges. Rolling back to a savepoint does
+not restore a tuple scan's position.
+
+Read the current tuple after a successful ``fetchNext()``. At
+``READ_COMMITTED`` and ``CURSOR_STABILITY`` the scan holds its row lock
+until you fetch again or close the scan. Close the scan in a
+``finally`` block so that stopping early also releases resources.::
 
  Server server ...
  
  Transaction trx = server.begin(IsolationMode.READ_COMMITTED);
+ boolean success = false;
  try {
-   boolean success = false      
    TupleContainer container = server.getTupleContainer(trx, 1);
    TupleScan scan = container.openScan(trx, false);
-   while (scan.fetchNext()) {
-     byte[] data = scan.getCurrentTuple();
-     // Do somthing with the tuple data
+   try {
+     while (scan.fetchNext()) {
+       byte[] data = scan.getCurrentTuple();
+       // Do something with the tuple data
+     }
+   } finally {
+     scan.close();
    }
    success = true;
  }
@@ -826,10 +832,10 @@ a rollback to a savepoint.::
 Updating tuples
 ===============
 
-In order to update a tuple, you must first obtain its Location using a
-scan. typically, if you intend to update the tuple, you should open the
-scan in UPDATE mode. This is done by supplying a boolean true as the
-second argument to ``openScan()`` method.
+Open an update scan by passing ``true`` to ``openScan()``. Use the
+current row's Location while the scan holds its update lock. An update
+requires a live tuple's starting slot and acquires an exclusive lock
+that lasts until the transaction ends.
 
 Note that in the current implementation of SimpleDBM, the space
 allocated to a tuple is never reduced, even if the tuple grows smaller
@@ -838,18 +844,22 @@ due to updates.::
  Server server ...
  
  Transaction trx = server.begin(IsolationMode.READ_COMMITTED);
+ boolean success = false;
  try {
-   boolean success = false      
    TupleContainer container = server.getTupleContainer(trx, 1);
    TupleScan scan = container.openScan(trx, true);
-   while (scan.fetchNext()) {
-     Location location = scan.getCurrentLocation();
-     byte[] data = scan.getCurrentTuple();
-     // Do somthing with the tuple data
-     // Assume updatedTuple contains update tuple data.
-     Storable updatedTuple = ... ;
-     // Update the tuple
-     container.update(trx, location, updatedTuple);
+   try {
+     while (scan.fetchNext()) {
+       Location location = scan.getCurrentLocation();
+       byte[] data = scan.getCurrentTuple();
+       // Do something with the tuple data
+       // Assume updatedTuple contains update tuple data.
+       Storable updatedTuple = ... ;
+       // Update the tuple
+       container.update(trx, location, updatedTuple);
+     }
+   } finally {
+     scan.close();
    }
    success = true;
  }
@@ -870,13 +880,17 @@ during the scan. Here is an example: ::
  Server server ...
  
  Transaction trx = server.begin(IsolationMode.READ_COMMITTED);
+ boolean success = false;
  try {
-   boolean success = false      
    TupleContainer container = server.getTupleContainer(trx, 1);
    TupleScan scan = container.openScan(trx, true);
-   while (scan.fetchNext()) {
-     Location location = scan.getCurrentLocation();
-     container.delete(trx, location);
+   try {
+     while (scan.fetchNext()) {
+       Location location = scan.getCurrentLocation();
+       container.delete(trx, location);
+     }
+   } finally {
+     scan.close();
    }
    success = true;
  }

@@ -28,7 +28,7 @@ then link it in the table and update its status as work progresses.
 | 9 | `fsm` | Free space maps, allocation, deallocation and recovery | [fsm.md](fsm.md) | First pass complete, follow-ups recorded |
 | 10 | `loc` | Shared location API and factory contracts | [loc.md](loc.md) | First pass complete, index follow-up recorded |
 | 11 | `im` | Index API and B-tree implementation. Search, splits, merges, scans and recovery | [im.md](im.md) | Four passes complete, follow-ups recorded |
-| 12 | `tuple` | Tuple storage, updates, deletion, scans and recovery | `tuple.md` | Pending |
+| 12 | `tuple` | Tuple storage, updates, deletion, scans and recovery | [tuple.md](tuple.md) | First pass complete, follow-ups recorded |
 | 13 | `wal` | Finalise the specification, reproduce failures, implement and benchmark the replacement, then run the full regression suite | [wal.md](wal.md) | Deferred until after `tuple` |
 
 ### Dependency notes
