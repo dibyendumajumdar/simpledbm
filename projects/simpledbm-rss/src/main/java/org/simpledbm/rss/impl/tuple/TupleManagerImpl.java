@@ -311,7 +311,6 @@ public class TupleManagerImpl extends BaseTransactionalModule implements
             clr.nextSegmentSlotNumber = logrec.oldNextSegmentSlot;
             return clr;
         } else if (undoable instanceof UndoableUpdateTupleSegment) {
-            // FIXME Test case needed
             UndoableUpdateTupleSegment logrec = (UndoableUpdateTupleSegment) undoable;
             UndoUpdateTupleSegment clr = new UndoUpdateTupleSegment(MODULE_ID,
                     TYPE_LOG_UNDOUPDATETUPLESEGMENT);
@@ -357,16 +356,14 @@ public class TupleManagerImpl extends BaseTransactionalModule implements
             Compensation clr = generateCompensation(undoable);
             clr.setUndoNextLsn(undoable.getPrevTrxLsn());
 
-            /*
-             * Since we need to log the space map update before logging the 
-             * page update, we apply the log record, calculate the space map
-             * changes, log the space map update, and then log the page update.
-             */
-            int spacebitsBefore = TwoBitSpaceCheckerImpl.mapFreeSpaceInfo(page
-                    .getSpace(), page.getFreeSpace());
-            redo(page, clr);
-            int spacebitsAfter = TwoBitSpaceCheckerImpl.mapFreeSpaceInfo(page
-                    .getSpace(), page.getFreeSpace());
+            // Deleting a slot releases its data but retains the directory
+            // entry. Predict the result so a failed log append cannot leave
+            // an unlogged change in the buffer.
+            int free = page.getFreeSpace();
+            int spacebitsBefore = TwoBitSpaceCheckerImpl.mapFreeSpaceInfo(
+                    page.getSpace(), free);
+            int spacebitsAfter = TwoBitSpaceCheckerImpl.mapFreeSpaceInfo(
+                    page.getSpace(), free + page.getDataLength(logrec.slotNumber));
 
             if (spacebitsAfter != spacebitsBefore) {
                 /*
@@ -389,6 +386,7 @@ public class TupleManagerImpl extends BaseTransactionalModule implements
                 }
             }
             Lsn lsn = trx.logInsert(page, clr);
+            redo(page, clr);
             bab.setDirty(lsn);
         } finally {
             bab.unfix();
@@ -411,36 +409,22 @@ public class TupleManagerImpl extends BaseTransactionalModule implements
             Compensation clr = generateCompensation(undoable);
             clr.setUndoNextLsn(undoable.getPrevTrxLsn());
 
-            TupleSegment ts = (TupleSegment) page.get(logrec.slotNumber,
-                    new TupleSegment.TupleSegmentFactory());
-            int tslength = ts.getStoredLength();
-            /*
-             * Since we need to log the space map update before logging the 
-             * page update, we apply the log record, calculate the space map
-             * changes, log the space map update, and then log the page update.
-             */
-            int spacebitsBefore = TwoBitSpaceCheckerImpl.mapFreeSpaceInfo(page
-                    .getSpace(), page.getFreeSpace() + tslength);
-            redo(page, clr);
-            int spacebitsAfter = TwoBitSpaceCheckerImpl.mapFreeSpaceInfo(page
-                    .getSpace(), page.getFreeSpace());
-
-            if (spacebitsAfter != spacebitsBefore) {
-                updateSpaceMapInfo(trx, page.getPageId().getContainerId(), page
-                        .getPageId().getPageNumber(), page
-                        .getSpaceMapPageNumber(), spacebitsAfter,
-                        spacebitsBefore);
-                if (log.isDebugEnabled()) {
-                    log.debug(this.getClass(), "undoDeleteSegment",
-                            "SIMPLEDBM-DEBUG: Updated space map information from "
-                                    + spacebitsBefore + " to " + spacebitsAfter
-                                    + " for page " + pageId
-                                    + " in space map page "
-                                    + page.getSpaceMapPageNumber()
-                                    + " as a result of " + clr);
+            // Only a logical delete advertised reclaimable space. Undoing
+            // a link added during growth changes neither size nor occupancy.
+            if ((logrec.newSegmentationFlags & TupleHelper.TUPLE_DELETED) != 0) {
+                int free = page.getFreeSpace();
+                int spacebitsBefore = TwoBitSpaceCheckerImpl.mapFreeSpaceInfo(
+                        page.getSpace(), free + page.getDataLength(logrec.slotNumber));
+                int spacebitsAfter = TwoBitSpaceCheckerImpl.mapFreeSpaceInfo(
+                        page.getSpace(), free);
+                if (spacebitsAfter != spacebitsBefore) {
+                    updateSpaceMapInfo(trx, pageId.getContainerId(),
+                            pageId.getPageNumber(), page.getSpaceMapPageNumber(),
+                            spacebitsAfter, spacebitsBefore);
                 }
             }
             Lsn lsn = trx.logInsert(page, clr);
+            redo(page, clr);
             bab.setDirty(lsn);
         } finally {
             bab.unfix();
@@ -2788,8 +2772,8 @@ public class TupleManagerImpl extends BaseTransactionalModule implements
      * special case, the UndoableReplaceSegmentLink is used, which also logs the
      * segmentation flags.
      * <p>
-     * TODO: Check what happens in failure scenarios similar to those of space
-     * map updates.
+     * If restart finds an incomplete chain, insert undo removes each new
+     * segment by its logged page and slot, independently of these links.
      * 
      * @see TupleInserterImpl#updatePrevSegment(int, int)
      * @see UndoableReplaceSegmentLink

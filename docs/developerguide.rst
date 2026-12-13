@@ -3825,6 +3825,25 @@ page update is logged first, followed by data page
 update. Note that this does not change the latch
 ordering.
 
+During tuple undo, the manager calculates the new space estimate
+while holding the data page exclusively. Removing an inserted segment
+frees its stored bytes and retains the slot directory entry. Restoring
+a logically deleted segment withdraws the space advertised by the
+delete. Restoring a link during rollback of tuple growth leaves the
+space estimate unchanged.
+
+Once any required map update has been logged, the manager appends
+the compensation log record before modifying the data page. It then
+applies the compensation and marks the page dirty with the record's
+LSN. If the append fails, the data page still matches its previous
+LSN. Recovery can repeat the undo even when the map update is already
+on disk.
+
+When an insert stops before a new segment is linked, undo locates
+each inserted segment by the page and slot in its log record. Undo
+of growth also restores the original tail link. This allows restart
+to remove unreachable segments without traversing an incomplete chain.
+
 .. [ASTRA-76] M.M.Astrahan, M.W.Blasgen, D.D.Chamberlin,
    K.P.Eswaran, J.N.Gray, P.P.Griffiths, W.F.King, R.A.Lorie,
    P.R.McJones, J.W.Mehl, G.R.Putzolu, I.L.Traiger, B.W.Wade

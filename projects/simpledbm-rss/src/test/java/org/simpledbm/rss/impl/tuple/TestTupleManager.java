@@ -109,7 +109,7 @@ public class TestTupleManager extends BaseTestCase {
         super(arg0);
     }
 
-    private Properties getLogProperties() {
+    static Properties getLogProperties() {
         Properties properties = new Properties();
         properties.setProperty("log.ctl.1", "log/control1/ctl.a");
         properties.setProperty("log.ctl.2", "log/control2/ctl.b");
@@ -142,7 +142,7 @@ public class TestTupleManager extends BaseTestCase {
         }
     }
 
-    private void initialize(TupleDB db) throws Exception {
+    static void initialize(TupleDB db) throws Exception {
         StorageContainer sc = db.storageFactory.create("dual");
         db.storageManager.register(0, sc);
         Page page = db.pageFactory.getInstance(db.pageFactory
@@ -797,9 +797,11 @@ public class TestTupleManager extends BaseTestCase {
         final TupleManager tuplemgr;
 
         public TupleDB(Platform platform, Properties props, boolean create) throws Exception {
+            this(platform, props, create, false);
+        }
 
-//            platform = new PlatformImpl(props);
-        	this.platform = platform;
+        TupleDB(Platform platform, Properties props, boolean create, boolean manualWrites) throws Exception {
+            this.platform = platform;
             storageFactory = new FileStorageContainerFactory(platform, props);
             logFactory = new LogFactoryImpl(platform, storageFactory, props);
             if (create) {
@@ -817,8 +819,10 @@ public class TestTupleManager extends BaseTestCase {
             lockmgr = lockmgrFactory.create(latchFactory, props);
             logmgr = logFactory.getLog();
             logmgr.start();
-            bufmgr = new BufferManagerImpl(platform, logmgr, pageFactory, 5, 11);
-            bufmgr.start();
+            bufmgr = new BufferManagerImpl(platform, logmgr, pageFactory, manualWrites ? 32 : 5, 11);
+            if (!manualWrites) {
+                bufmgr.start();
+            }
             loggableFactory = new LoggableFactoryImpl(platform, objectFactory,
                     props);
             moduleRegistry = new TransactionalModuleRegistryImpl(platform,
@@ -827,6 +831,9 @@ public class TestTupleManager extends BaseTestCase {
                     storageFactory, storageManager, bufmgr, lockmgr,
                     loggableFactory, latchFactory, objectFactory,
                     moduleRegistry, props);
+            if (manualWrites) {
+                trxmgr.setCheckpointInterval(Integer.MAX_VALUE);
+            }
             spacemgr = new FreeSpaceManagerImpl(platform, objectFactory,
                     pageFactory, logmgr, bufmgr, storageManager,
                     storageFactory, loggableFactory, trxmgr, moduleRegistry,
