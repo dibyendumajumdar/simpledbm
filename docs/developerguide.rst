@@ -2606,188 +2606,111 @@ differs from the Storage Manager module in following ways:
 Operations
 ==========
 
-Obtaining an instance of SpaceMgr
+Obtaining a free space manager
+------------------------------
+
+The default implementation is
+``org.simpledbm.rss.impl.fsm.FreeSpaceManagerImpl``. Construct it before
+starting the transaction manager so its recovery handlers are registered.
+
+::
+
+ FreeSpaceManager spacemgr = new FreeSpaceManagerImpl(platform,
+     objectFactory, pageFactory, logmgr, bufmgr, storageManager,
+     storageFactory, loggableFactory, trxmgr, moduleRegistry, properties);
+
+Creating and extending a container
 ---------------------------------
 
-The default implementation of the SpaceMgr module is
-org.simpledbm.rss.sm.impl.SpaceMgrImpl.
-As can be seen in the example below, the SpaceMgr module depends
-upon a number of other modules.
+Hold an exclusive lock on the new container ID. Choose an unused file
+name and ID. Creation is transactional and uses page 0 of container 0
+to log the creation of the new file. The following example uses an
+existing transaction and a one-bit map for raw pages.
 
 ::
 
-  SpaceMgr spacemgr = new SpaceMgrImpl(objectFactory, pageFactory,
-    logmgr, bufmgr, storageManager, storageFactory,
-    loggableFactory, trxmgr, moduleRegistry);
+ spacemgr.createContainer(trx, "testctr.dat", 1, 1, 64,
+     pageFactory.getRawPageType());
 
-Creating a Container
---------------------
-Following sample code demonstrates how to create a Container. Note
-that for correct operation, the container ID allocated to the new
-container should be locked exclusively prior to creating the
-container. This will prevent other transactions from manipulating
-the same container.
+The first extent contains a header at page 0 and a space map at page 1.
+An extent contains at least four pages and at most one map's capacity.
+A subsequent map occupies the first page of its own range. Extension
+formats that page as a map and marks it full. All other new pages use
+the container's data page type.
 
-::
-
- SpaceMgr spacemgr = new SpaceMgrImpl(...);
- Transaction trx = trxmgr.begin();
- boolean okay = false;
- try {
-   // Create a new Container named testctr.dat and assign it a container
-   // ID of 1. This container will use RawPages as its data page.
-
-   int containerId = 1;
-   int spaceBits = 1;
-   int extentSize = 64;
-   spacemgr.createContainer(trx, "testctr.dat", containerId,
-      spaceBits, extentSize, pageFactory.getRawPageType());
-
-   okay = true;
- }
- finally {
-   if (okay) {
-      trx.commit();
-   }
-   else {
-      trx.abort();
-   }
- }
-
-Note that the container create operation is transactional.
-
-Extending a Container
----------------------
-
-When a container is initially created, it is allocated an extent of
-specified size. The extent is the minimum allocation unit for a
-container; a container is always expanded in extents.
-
-::
-
- Transaction trx = trxmgr.begin();
- spacemgr.extendContainer(trx, 1);
- trx.commit();
+To extend the container, hold at least a shared lock on its ID and call
+``spacemgr.extendContainer(trx, 1)`` without holding a space map latch.
+A completed extension is a nested top action. It survives rollback of
+the caller's transaction. An interrupted extension must be able to
+restore the previous extent count, map count and last map page number.
 
 Deleting a container
 --------------------
 
-Note that prior to deleting a container, you must acquire an
-Exclusive lock on the container ID. This will prevent other transactions
-from accessing the same container.
+Hold an exclusive lock on the container ID and call
+``spacemgr.dropContainer(trx, 1)``. Commit removes the cached pages,
+registration, file and pooled cursors. Abort cancels the pending drop.
+Return all cursors and release page pins before allowing the drop.
 
-Deleting a container is as simple an operation as extending it::
+A failure may occur after deletion but before the log records completion.
+Restart analysis treats the committed drop as final before it tries to
+reopen checkpoint files. Redo skips obsolete creation records while
+allowing later reuse of the ID. A pending drop can safely delete an
+already absent file.
 
- Transaction trx = trxmgr.begin();
- spacemgr.dropContainer(trx, 1);
- trx.commit();
+Searching and updating space information
+-----------------------------------------
 
-An important point to note about the container delete operation
-is that the physical removal of the container is deferred until
-the transaction commits. This is done to allow the delete operation
-to be rolled back in case the transaction aborts.
+Each map entry holds a value from 0 to 1 or 0 to 3. Zero denotes
+unused space. The client decides how to interpret the other values.
+A successful search leaves the map fixed with the requested latch.
+A search returning -1 leaves no map fixed. The cursor can wrap to
+search the earlier part of the starting map. A full container can be
+extended and the search retried.
 
-A limitation in the current implementation is that the container
-is not physically removed. This will be fixed in a future revision
-of the module.
-
-Searching for free space
-------------------------
-
-At the time of creating a container, you can specify the number
-of bits that should be used to track space information for each
-individual page. At present, you can either use a single
-bit or two bits. If one bit is used, the possible values are
-0 and 1, if two bits are used, then the possible values are 0,
-1,2 and 3. The SpaceMgr module initializes the space bits with a
-value of 0, hence this value always means unused or unallocated
-space. The interpretation of other values is upto the client;
-SpaceMgr merely provides the mechanism to maintain
-this data.
-
-As an example, in the BTree module, containers are created with
-a single bit for each page. The value 0 is used to identify
-unallocated pages, 1 is used for allocated pages.
-
-In order to search for free space, you first need to obtain
-a SpaceCursor. The SpaceCursor mechanism allows you to perform
-following actions:
-
-* Search for page with specified space usage, and fix 
-  associated space map page exclusively.
-
-* Update the space map information for a page, and log this 
-  operation.
-
-* Fix a specific space map page.
-
-* Unfix the currently fixed space map page.
-
-When you search for free space, you need to provide an implementation
-of ``SpaceChecker``; this will be invoked by SpaceMgr module to
-check whether a page meets the space requirements of the client.
-
-Here is an example of a search that attempts to locate pages that
-are unallocated::
-
- int pageNumber = spaceCursor.
-      findAndFixSpaceMapPageExclusively(new SpaceChecker() {
-   public boolean hasSpace(int value) {
-      return value == 0;
-   }
- });
-
-If the SpaceCursor cannot locate a suitable page, it returns -1. Otherwise it
-returns the page that satisfied the space request.
-
-An important point to note is that just because space map information
-indicates that the page has free space, does not always mean that the page
-will be able to satisfy the request. Some modules, such as the TupleMgr
-module, may mark pages as free even though they are still occupied.
-Please refer to the TupleMgr documentation to understand why this is
-so. In general, it is upto the client module to ensure that the space
-map information is accurate and up-to-date.
-
-Usually, if the space map search returns -1, the container needs to be
-extended and then the search retried.
-
-Updating space information
---------------------------
-
-A successful search will result in the space map page being exclusively
-latched. Hence, after the search, the client must unfix the page. Failure
-to do so will cause pages to remain fixed and exhaust the Buffer Pool.
-The SpaceCursor interface provides an interface for unfixing the
-currently fixed space map page.
+The following example reserves a page using an undoable change in a
+one-bit map. The caller must protect the reservation until it can
+safely be undone or made permanent.
 
 ::
 
- Transaction trx = trxmgr.begin();
- spaceCursor.updateAndLogRedoOnly(trx, pageNumber, 1);
- spaceCursor.unfixCurrentSpaceMapPage();
- trx.commit();
-
-Above example also shows how to update the space map page information
-and also log it to the Write Ahead Log.
-
-There will be times when the client wishes to update the space
-information for a specific page. In this situation it is the client's
-responsibility to know which space map page contains the associated
-data.
-
-The SpaceCursor interface supports accessing a specific space
-map page, provided it is known which page is desired::
- 
- Transaction trx = trxmgr.begin();
- SpaceCursor spcursor = spaceMgr.getSpaceCursor(containerId);
- spcursor.fixSpaceMapPageExclusively(spaceMapPageNumber,
-   pageNumber);
- try {
-   pcursor.updateAndLogRedoOnly(trx, pageNumber, spacebits);
- } finally {
-   spcursor.unfixCurrentSpaceMapPage();
+ FreeSpaceCursor cursor = spacemgr.getSpaceCursor(containerId);
+ int pageNumber = cursor.findAndFixSpaceMapPageExclusively(value -> value == 0);
+ if (pageNumber != -1) {
+     try {
+         cursor.updateAndLogUndoably(trx, pageNumber, 1);
+     } finally {
+         cursor.unfixCurrentSpaceMapPage();
+     }
  }
- trx.commit();
+
+A shared search is suitable for finding candidates. Unfix the map
+before acquiring a data page latch and check the actual space on the
+data page. Uncommitted deletes can make an estimate optimistic.
+Release the current map before another search or returning a pooled
+cursor. Both update methods require exclusive access and validate
+the page range and value before appending a log record.
+
+For estimates that depend on several transactions, recompute the map
+entry during undo. Section 4 of Mohan's RJ9732 describes the ordering.
+Hold the data page latch across the map change. During forward processing,
+log the data change first. During undo, log the map change before the
+data page compensation record. The caller can use the stored map page
+number to update a specific entry.
+
+::
+
+ FreeSpaceCursor cursor = spacemgr.getSpaceCursor(containerId);
+ cursor.fixSpaceMapPageExclusively(spaceMapPageNumber, pageNumber);
+ try {
+     cursor.updateAndLogRedoOnly(trx, pageNumber, spaceBits);
+ } finally {
+     cursor.unfixCurrentSpaceMapPage();
+ }
+
+``openScan`` is conservative. It visits pages from page 2 in order,
+including pages marked zero and any later map pages. Check the page
+type and contents before using it.
 
 ====================
 Slotted Page Manager

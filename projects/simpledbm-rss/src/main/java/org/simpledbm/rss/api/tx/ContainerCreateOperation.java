@@ -32,20 +32,16 @@
 package org.simpledbm.rss.api.tx;
 
 /**
- * Defines the interface for the Container Delete operation. ARIES requires
- * container delete operations to be marked so that during the restart analysis
- * phase, all pages related to the deleted container can be removed from dirty
- * pages table. Also, the container itself is closed and removed from
- * StorageManager to disallow further updates to it.
- * <p>
- * Constraints: Must not be part of the Redoable hierarchy.
+ * Identifies the container created by a record logged against a bootstrap
+ * page. Recovery uses this ID to avoid replaying a superseded creation
+ * or replacing a file already reopened from the checkpoint.
  * 
  * @author Dibyendu Majumdar
  * @since 26-Aug-2005
  */
 public interface ContainerCreateOperation extends Loggable {
     /**
-     * Returns the ID of the container that is to be deleted.
+     * Returns the ID of the new container.
      */
     int getContainerId();
 }

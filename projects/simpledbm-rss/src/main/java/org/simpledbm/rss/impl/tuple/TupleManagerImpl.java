@@ -671,7 +671,9 @@ public class TupleManagerImpl extends BaseTransactionalModule implements
                  */
                 if ((previouslySeenPageNumber != -1 && pageNumber == previouslySeenPageNumber)
                         || pageNumber == -1) {
-                    // FIXME Test case needed
+                    // A repeated candidate still holds the shared map latch.
+                    // Extension takes the header first and may need this map.
+                    spcursor.unfixCurrentSpaceMapPage();
                     spaceMgr.extendContainer(trx, containerId);
                     pageNumber = spcursor
                             .findAndFixSpaceMapPageShared(new TwoBitSpaceCheckerImpl(

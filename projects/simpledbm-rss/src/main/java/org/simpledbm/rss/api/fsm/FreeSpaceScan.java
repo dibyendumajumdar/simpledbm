@@ -32,7 +32,7 @@
 package org.simpledbm.rss.api.fsm;
 
 /**
- * Provides an interface for scanning for non-empty pages within a container.
+ * Scans candidate pages within a container, including empty pages.
  * Note that the scan may return pages that are not data pages; the caller must
  * check that the page is of the appropriate type. Pages are returned in order
  * from start of the container.

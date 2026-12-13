@@ -25,7 +25,7 @@ then link it in the table and update its status as work progresses.
 | 6 | `locking` | Lock compatibility, conversions, timeouts and deadlock detection | [locking.md](locking.md) | First pass complete, follow-ups recorded |
 | 7 | `bm` | Buffer pinning, eviction, dirty pages and write-ahead ordering | [bm.md](bm.md) | First pass complete, follow-ups recorded |
 | 8 | `tx` | Transaction and module registries, logging, rollback, checkpoints and recovery | [tx.md](tx.md) | First pass complete, follow-ups recorded |
-| 9 | `fsm` | Free space maps, allocation, deallocation and recovery | `fsm.md` | Pending |
+| 9 | `fsm` | Free space maps, allocation, deallocation and recovery | [fsm.md](fsm.md) | First pass complete, follow-ups recorded |
 | 10 | `loc` | Shared location API and factory contracts | `loc.md` | Pending |
 | 11 | `im` | Index API and B-tree implementation. Search, splits, merges, scans and recovery | `im.md` | Pending |
 | 12 | `tuple` | Tuple storage, updates, deletion, scans and recovery | `tuple.md` | Pending |

@@ -72,7 +72,8 @@ public abstract class FreeSpaceMapPage extends Page {
      *            updated.
      * @param value New space allocation value
      * @throws FreeSpaceManagerException Thrown if the specified page is not
-     *             handled by this space map page.
+     *             handled by this space map page or the value does not fit
+     *             its entry width.
      */
     public abstract void setSpaceBits(int pageNumber, int value);
 

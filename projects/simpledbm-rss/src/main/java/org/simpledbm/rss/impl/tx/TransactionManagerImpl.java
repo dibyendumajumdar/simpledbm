@@ -75,6 +75,7 @@ import org.simpledbm.rss.api.st.StorageContainerInfo;
 import org.simpledbm.rss.api.st.StorageManager;
 import org.simpledbm.rss.api.tx.BaseLoggable;
 import org.simpledbm.rss.api.tx.Compensation;
+import org.simpledbm.rss.api.tx.ContainerCreateOperation;
 import org.simpledbm.rss.api.tx.ContainerDeleteOperation;
 import org.simpledbm.rss.api.tx.ContainerOpenOperation;
 import org.simpledbm.rss.api.tx.Lockable;
@@ -210,6 +211,10 @@ public final class TransactionManagerImpl implements TransactionManager {
      * operations need to be redone or not.
      */
     private HashMap<Integer, Lsn> containerLsn = new HashMap<Integer, Lsn>();
+
+    // Creation is logged against the shared bootstrap page. Removing the
+    // deleted container's own dirty pages cannot suppress that earlier record.
+    private final HashMap<Integer, Lsn> lastContainerDelete = new HashMap<>();
 
     /**
      * Protects modifications to the transaction table. Must be latched
@@ -929,8 +934,8 @@ public final class TransactionManagerImpl implements TransactionManager {
      * deleted. Also remove the container from the list of active containers.
      * Finally remove the container from the map of newly open containers.
      */
-    private void processContainerDelete(Loggable loggable) {
-        ContainerDeleteOperation containerDelete = (ContainerDeleteOperation) loggable;
+    private void processContainerDelete(ContainerDeleteOperation containerDelete, Lsn lsn) {
+        lastContainerDelete.put(containerDelete.getContainerId(), lsn);
         if (log.isDebugEnabled()) {
             log
                     .debug(
@@ -1204,10 +1209,18 @@ public final class TransactionManagerImpl implements TransactionManager {
             }
 
             else if (loggable instanceof TrxEnd) {
+                // A committed drop can already have removed the file before
+                // its completion record reached the log. Do not reopen it.
+                for (PostCommitAction action : restartPendingActions) {
+                    if (action instanceof ContainerDeleteOperation drop
+                            && action.getTrxId().equals(loggable.getTrxId())) {
+                        processContainerDelete(drop, logrec.getLsn());
+                    }
+                }
                 deleteTransaction(trx);
             }
 
-            if (loggable instanceof ContainerDeleteOperation) {
+            if (loggable instanceof ContainerDeleteOperation drop) {
                 /*
                  * ARIES: Here we are supposed to to do following:
                  * WHEN('OSfile_return') delete from Dirty_pages all pages of returned file.
@@ -1215,7 +1228,7 @@ public final class TransactionManagerImpl implements TransactionManager {
                  * changes to non-existent pages during redo. If the pages subsequently become part of
                  * another container, then it will cause chaos. 
                  */
-                processContainerDelete(loggable);
+                processContainerDelete(drop, logrec.getLsn());
             }
 
             if (loggable instanceof ContainerOpenOperation) {
@@ -1321,7 +1334,22 @@ public final class TransactionManagerImpl implements TransactionManager {
         }
     }
 
+    private boolean obsoleteCreate(Loggable record, Lsn checkpoint) {
+        if (!(record instanceof ContainerCreateOperation create)) {
+            return false;
+        }
+        int id = create.getContainerId();
+        Lsn deleted = lastContainerDelete.get(id);
+        if (deleted != null && record.getLsn().compareTo(deleted) < 0) {
+            return true;
+        }
+        // A dirty bootstrap page can take redo back before the checkpoint.
+        // Recreating a file already reopened from that checkpoint destroys it.
+        return record.getLsn().compareTo(checkpoint) < 0 && storageManager.getInstance(id) != null;
+    }
+
     private void redoRecords(LogReader reader) {
+        Lsn checkpoint = logmgr.getCheckpointLsn();
         Lsn durableLsn = logmgr.getDurableLsn();
         LogRecord logrec = reader.getNext();
 
@@ -1333,17 +1361,7 @@ public final class TransactionManagerImpl implements TransactionManager {
                         "SIMPLEDBM-TRACE: Processing log record " + loggable);
             }
 
-            //            if (loggable instanceof ContainerDeleteOperation) {
-            //                /*
-            //                 * This is a kludge to ensure that the open container action for a 
-            //                 * container that is deleted as a result of aborting create container is
-            //                 * undone.
-            //                 */
-            //                removeDeletedContainer(loggable);
-            //            }
-
-            if (loggable instanceof Redoable) {
-
+            if (loggable instanceof Redoable && !obsoleteCreate(loggable, checkpoint)) {
                 PageId[] pageIds;
                 if (loggable instanceof MultiPageRedo) {
                     pageIds = ((MultiPageRedo) loggable).getPageIds();
@@ -1703,6 +1721,7 @@ public final class TransactionManagerImpl implements TransactionManager {
 
         restartPendingActions.clear();
         restartPendingActions = null;
+        lastContainerDelete.clear();
     }
 
     /**

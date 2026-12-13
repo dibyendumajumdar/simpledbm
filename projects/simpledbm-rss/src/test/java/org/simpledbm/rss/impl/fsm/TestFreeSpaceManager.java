@@ -31,11 +31,21 @@
  */
 package org.simpledbm.rss.impl.fsm;
 
+import static org.junit.Assert.assertThrows;
+
+import java.nio.file.Files;
 import java.util.Properties;
 
 import junit.framework.Test;
 import junit.framework.TestSuite;
+import org.simpledbm.common.api.exception.SimpleDBMException;
 import org.simpledbm.common.api.platform.Platform;
+import org.simpledbm.common.impl.platform.PlatformImpl;
+import org.simpledbm.rss.api.fsm.FreeSpaceCursor;
+import org.simpledbm.rss.api.tx.BaseTransactionalModule;
+import org.simpledbm.rss.api.tx.Loggable;
+import org.simpledbm.rss.api.tx.Redoable;
+import org.simpledbm.rss.api.wal.Lsn;
 import org.simpledbm.common.api.registry.ObjectRegistry;
 import org.simpledbm.common.api.tx.IsolationMode;
 import org.simpledbm.common.impl.registry.ObjectRegistryImpl;
@@ -85,6 +95,7 @@ public class TestFreeSpaceManager extends BaseTestCase {
                     .getInstance(FreeSpaceManagerImpl.TYPE_ONEBITSPACEMAPPAGE,
                             new PageId(1, 0));
             onebitsmp.setFirstPageNumber(0);
+            assertThrows(FreeSpaceManagerException.class, () -> onebitsmp.setSpaceBits(0, 2));
             assertEquals(onebitsmp.getCount(), 65328);
             for (int i = 0; i < onebitsmp.getCount(); i++) {
                 assertTrue(onebitsmp.getSpaceBits(i) == 0);
@@ -106,6 +117,7 @@ public class TestFreeSpaceManager extends BaseTestCase {
                     .getInstance(FreeSpaceManagerImpl.TYPE_TWOBITSPACEMAPPAGE,
                             new PageId(1, 0));
             twobitsmp.setFirstPageNumber(0);
+            assertThrows(FreeSpaceManagerException.class, () -> twobitsmp.setSpaceBits(2, 4));
             for (int i = 0; i < twobitsmp.getCount(); i++) {
                 assertTrue(twobitsmp.getSpaceBits(i) == 0);
             }
@@ -321,6 +333,317 @@ public class TestFreeSpaceManager extends BaseTestCase {
         }
     }
 
+    private static final String DEFAULT_PATH = "testdata/TestFreeSpaceManager";
+    private String testPath = DEFAULT_PATH;
+    private int buffers = 3;
+
+    private MyDB createSmallContainer() throws Exception {
+        testPath = Files.createTempDirectory("rss-fsm-").toString();
+        FreeSpaceManagerImpl.SpaceMapPageImpl.TESTING = true;
+        MyDB db = new MyDB(platform, true);
+        Transaction trx = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+        db.spacemgr.createContainer(trx, "small.dat", 1, 2, 8,
+                db.pageFactory.getRawPageType());
+        trx.commit();
+        return db;
+    }
+
+    @Override
+    protected void tearDown() throws Exception {
+        try {
+            FreeSpaceManagerImpl.SpaceMapPageImpl.TESTING = false;
+            if (!testPath.equals(DEFAULT_PATH)) {
+                Properties p = new Properties();
+                p.setProperty("storage.basePath", testPath);
+                new FileStorageContainerFactory(platform, p).drop();
+            }
+        } finally {
+            super.tearDown();
+        }
+    }
+
+    public void testWrappedSearch() throws Exception {
+        checkWrappedSearch();
+    }
+
+    private void checkWrappedSearch() throws Exception {
+        MyDB db = createSmallContainer();
+        try {
+            Transaction trx = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            db.spacemgr.extendContainer(trx, 1);
+            FreeSpaceCursor cursor = db.spacemgr.getSpaceCursor(1);
+            cursor.fixSpaceMapPageExclusively(10, 11);
+            try {
+                cursor.updateAndLogRedoOnly(trx, 11, 2);
+            } finally {
+                cursor.unfixCurrentSpaceMapPage();
+            }
+            trx.commit();
+            for (int i = 0; i < 2; i++) {
+                try {
+                    assertEquals(11, cursor.findAndFixSpaceMapPageShared(value -> value == 2));
+                } finally {
+                    cursor.unfixCurrentSpaceMapPage();
+                }
+            }
+        } finally {
+            db.shutdown();
+        }
+    }
+
+    public void testMapCreationWithResidentExtent() throws Exception {
+        buffers = 24;
+        checkWrappedSearch();
+    }
+
+    public void testCursorAfterExtension() throws Exception {
+        MyDB db = createSmallContainer();
+        try {
+            FreeSpaceCursor cursor = db.spacemgr.getSpaceCursor(1);
+            assertEquals(-1, cursor.findAndFixSpaceMapPageShared(value -> false));
+            FreeSpaceCursor stale = db.spacemgr.getSpaceCursor(1);
+            assertEquals(-1, stale.findAndFixSpaceMapPageShared(value -> false));
+            Transaction trx = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            db.spacemgr.extendContainer(trx, 1);
+            FreeSpaceCursor writer = db.spacemgr.getSpaceCursor(1);
+            writer.fixSpaceMapPageExclusively(1, 8);
+            try {
+                writer.updateAndLogRedoOnly(trx, 8, 2);
+            } finally {
+                writer.unfixCurrentSpaceMapPage();
+            }
+            trx.commit();
+            // Search past the cached limit within a single call. Page 8
+            // is covered by the old map even though a new map is linked.
+            try {
+                assertEquals(8, stale.findAndFixSpaceMapPageShared(value -> value == 2));
+            } finally {
+                stale.unfixCurrentSpaceMapPage();
+            }
+            for (int n = 2; n <= 15; n++) {
+                if (n == 10) {
+                    continue;
+                }
+                try {
+                    assertEquals(n, cursor.findAndFixSpaceMapPageExclusively(value -> value < 3));
+                } finally {
+                    cursor.unfixCurrentSpaceMapPage();
+                }
+            }
+        } finally {
+            db.shutdown();
+        }
+    }
+
+    public void testExtensionUndoImage() throws Exception {
+        MyDB db = createSmallContainer();
+        try {
+            Transaction trx = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            db.spacemgr.extendContainer(trx, 1);
+            db.spacemgr.extendContainer(trx, 1);
+            Loggable end = db.loggableFactory.getInstance(db.logmgr.read(trx.getLastLsn()));
+            FreeSpaceManagerImpl.UpdateHeaderPage header =
+                    (FreeSpaceManagerImpl.UpdateHeaderPage) db.loggableFactory.getInstance(
+                            db.logmgr.read(end.getPrevTrxLsn()));
+            trx.abort();
+            assertEquals(10, header.oldLastSpaceMapPage);
+            assertEquals(2, header.oldNumberOfExtents);
+            assertEquals(3, header.newNumberOfExtents);
+        } finally {
+            db.shutdown();
+        }
+    }
+
+    public void testRejectedMapWrites() throws Exception {
+        MyDB db = createSmallContainer();
+        try {
+            Transaction trx = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            FreeSpaceCursor cursor = db.spacemgr.getSpaceCursor(1);
+            Lsn before = trx.getLastLsn();
+            assertThrows(FreeSpaceManagerException.class,
+                    () -> cursor.fixSpaceMapPageExclusively(0, 2));
+            cursor.fixSpaceMapPageExclusively(1, 2);
+            try {
+                assertThrows(FreeSpaceManagerException.class,
+                        () -> cursor.updateAndLogRedoOnly(trx, 2, 4));
+                assertThrows(FreeSpaceManagerException.class,
+                        () -> cursor.updateAndLogUndoably(trx, 2, -1));
+                assertThrows(FreeSpaceManagerException.class,
+                        () -> cursor.updateAndLogRedoOnly(trx, 10, 1));
+                assertEquals(0, cursor.getCurrentSpaceMapPage().getSpaceBits(3));
+                assertEquals(before, trx.getLastLsn());
+            } finally {
+                cursor.unfixCurrentSpaceMapPage();
+            }
+            trx.abort();
+        } finally {
+            db.shutdown();
+        }
+    }
+
+    public void testSharedMapOwnership() throws Exception {
+        MyDB db = createSmallContainer();
+        try {
+            Transaction trx = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            FreeSpaceCursor cursor = db.spacemgr.getPooledSpaceCursor(1);
+            Lsn before = trx.getLastLsn();
+            int page = cursor.findAndFixSpaceMapPageShared(value -> value == 0);
+            try {
+                assertThrows(FreeSpaceManagerException.class,
+                        () -> cursor.updateAndLogUndoably(trx, page, 2));
+                assertEquals(before, trx.getLastLsn());
+                assertEquals(0, cursor.getCurrentSpaceMapPage().getSpaceBits(page));
+                assertThrows(SimpleDBMException.class,
+                        () -> cursor.findAndFixSpaceMapPageShared(value -> true));
+                assertThrows(SimpleDBMException.class,
+                        () -> db.spacemgr.releaseSpaceCursor(cursor));
+            } finally {
+                cursor.unfixCurrentSpaceMapPage();
+            }
+            db.spacemgr.releaseSpaceCursor(cursor);
+            trx.abort();
+        } finally {
+            db.shutdown();
+        }
+    }
+
+    public void testMapRollback() throws Exception {
+        MyDB db = createSmallContainer();
+        try {
+            Transaction trx = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            FreeSpaceCursor cursor = db.spacemgr.getSpaceCursor(1);
+            cursor.fixSpaceMapPageExclusively(1, 2);
+            try {
+                cursor.updateAndLogRedoOnly(trx, 2, 1);
+                cursor.updateAndLogUndoably(trx, 2, 3);
+                cursor.updateAndLogRedoOnly(trx, 3, 2);
+            } finally {
+                cursor.unfixCurrentSpaceMapPage();
+            }
+            trx.abort();
+            cursor.fixSpaceMapPageExclusively(1, 2);
+            try {
+                assertEquals(1, cursor.getCurrentSpaceMapPage().getSpaceBits(2));
+                assertEquals(2, cursor.getCurrentSpaceMapPage().getSpaceBits(3));
+            } finally {
+                cursor.unfixCurrentSpaceMapPage();
+            }
+        } finally {
+            db.shutdown();
+        }
+    }
+
+    private void discardCache(MyDB db) {
+        // Neither a final buffer flush nor a new checkpoint should run.
+        db.logmgr.shutdown();
+        db.storageManager.shutdown();
+        platform.shutdown();
+        platform = new PlatformImpl(new Properties());
+    }
+
+    public void testRestartWithCheckpointedCreate() throws Exception {
+        buffers = 24;
+        MyDB db = createSmallContainer();
+        try {
+            ((TransactionManagerImpl) db.trxmgr).checkpoint();
+        } finally {
+            discardCache(db);
+        }
+        checkSmallContainer();
+    }
+
+    private void checkSmallContainer() throws Exception {
+        MyDB reopened = new MyDB(platform, false);
+        try {
+            FreeSpaceCursor cursor = reopened.spacemgr.getSpaceCursor(1);
+            try {
+                assertEquals(2, cursor.findAndFixSpaceMapPageShared(value -> value == 0));
+            } finally {
+                cursor.unfixCurrentSpaceMapPage();
+            }
+        } finally {
+            reopened.shutdown();
+        }
+    }
+
+    public void testRestartWithReusedId() throws Exception {
+        buffers = 24;
+        MyDB db = createSmallContainer();
+        try {
+            Transaction trx = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            db.spacemgr.dropContainer(trx, 1);
+            trx.commit();
+            trx = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            db.spacemgr.createContainer(trx, "replacement.dat", 1, 1, 4,
+                    db.pageFactory.getRawPageType());
+            trx.commit();
+        } finally {
+            discardCache(db);
+        }
+        checkSmallContainer();
+        assertFalse(db.storageFactory.exists("small.dat"));
+        assertTrue(db.storageFactory.exists("replacement.dat"));
+    }
+
+    public void testRestartAfterLoggedDrop() throws Exception {
+        buffers = 24;
+        MyDB db = createSmallContainer();
+        try {
+            Transaction trx = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            db.spacemgr.dropContainer(trx, 1);
+            trx.commit();
+            db.logmgr.flush();
+        } finally {
+            discardCache(db);
+        }
+        MyDB reopened = new MyDB(platform, false);
+        try {
+            assertNull(reopened.storageManager.getInstance(1));
+            assertFalse(reopened.storageFactory.exists("small.dat"));
+        } finally {
+            reopened.shutdown();
+        }
+    }
+
+    public void testRestartAfterPhysicalDrop() throws Exception {
+        MyDB db = createSmallContainer();
+        // Keep the checkpoint listing the container and the durable transaction
+        // end, but interrupt the callback before the completion record.
+        RuntimeException interruption = new RuntimeException("after delete");
+        try {
+            db.bufmgr.writeBuffers();
+            ((TransactionManagerImpl) db.trxmgr).checkpoint();
+            db.moduleRegistry.registerModule(FreeSpaceManagerImpl.MODULE_ID,
+                    new BaseTransactionalModule() {
+                        public void redo(Page page, Redoable record) {
+                            db.spacemgr.redo(page, record);
+                        }
+
+                        public void redo(Loggable record) {
+                            db.spacemgr.redo(record);
+                            throw interruption;
+                        }
+                    });
+            Transaction trx = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            db.spacemgr.dropContainer(trx, 1);
+            assertSame(interruption, assertThrows(RuntimeException.class, trx::commit));
+            assertFalse(db.storageFactory.exists("small.dat"));
+        } finally {
+            discardCache(db);
+        }
+        MyDB reopened = new MyDB(platform, false);
+        try {
+            assertNull(reopened.storageManager.getInstance(1));
+            assertFalse(reopened.storageFactory.exists("small.dat"));
+            Transaction trx = reopened.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            reopened.spacemgr.createContainer(trx, "small.dat", 1, 1, 4,
+                    reopened.pageFactory.getRawPageType());
+            trx.commit();
+        } finally {
+            reopened.shutdown();
+        }
+    }
+
     class MyDB {
         /* Create the write ahead log */
         final Platform platform;
@@ -354,8 +677,8 @@ public class TestFreeSpaceManager extends BaseTestCase {
             properties.setProperty("logging.properties.file",
                     "classpath:simpledbm.logging.properties");
             properties.setProperty("logging.properties.type", "log4j");
-            properties.setProperty("storage.basePath",
-                    "testdata/TestFreeSpaceManager");
+            properties.setProperty("storage.basePath", testPath);
+            properties.setProperty("transaction.ckpt.interval", "2147483647");
 
 //            platform = new PlatformImpl(properties);
             this.platform = platform;
@@ -376,7 +699,8 @@ public class TestFreeSpaceManager extends BaseTestCase {
             lockmgrFactory = new LockManagerFactoryImpl(platform, properties);
             lockmgr = lockmgrFactory.create(latchFactory, properties);
             logmgr = logFactory.getLog();
-            bufmgr = new BufferManagerImpl(platform, logmgr, pageFactory, 3, 11);
+            bufmgr = new BufferManagerImpl(platform, logmgr, pageFactory, buffers, 11);
+            bufmgr.setBufferWriterSleepInterval(Integer.MAX_VALUE);
             loggableFactory = new LoggableFactoryImpl(platform, objectFactory,
                     properties);
             moduleRegistry = new TransactionalModuleRegistryImpl(platform,
@@ -403,7 +727,14 @@ public class TestFreeSpaceManager extends BaseTestCase {
                 pageFactory.store(page);
             }
 
-            trxmgr.start();
+            try {
+                trxmgr.start();
+            } catch (RuntimeException | Error e) {
+                bufmgr.shutdown();
+                logmgr.shutdown();
+                storageManager.shutdown();
+                throw e;
+            }
         }
 
         void shutdown() {
@@ -428,6 +759,17 @@ public class TestFreeSpaceManager extends BaseTestCase {
         suite.addTest(new TestFreeSpaceManager("testExtendContainer"));
         suite.addTest(new TestFreeSpaceManager("testSpaceCursor"));
         suite.addTest(new TestFreeSpaceManager("testReopenContainer"));
+        suite.addTest(new TestFreeSpaceManager("testWrappedSearch"));
+        suite.addTest(new TestFreeSpaceManager("testCursorAfterExtension"));
+        suite.addTest(new TestFreeSpaceManager("testExtensionUndoImage"));
+        suite.addTest(new TestFreeSpaceManager("testRejectedMapWrites"));
+        suite.addTest(new TestFreeSpaceManager("testSharedMapOwnership"));
+        suite.addTest(new TestFreeSpaceManager("testMapRollback"));
+        suite.addTest(new TestFreeSpaceManager("testRestartAfterPhysicalDrop"));
+        suite.addTest(new TestFreeSpaceManager("testRestartAfterLoggedDrop"));
+        suite.addTest(new TestFreeSpaceManager("testRestartWithReusedId"));
+        suite.addTest(new TestFreeSpaceManager("testRestartWithCheckpointedCreate"));
+        suite.addTest(new TestFreeSpaceManager("testMapCreationWithResidentExtent"));
         return suite;
     }
 }

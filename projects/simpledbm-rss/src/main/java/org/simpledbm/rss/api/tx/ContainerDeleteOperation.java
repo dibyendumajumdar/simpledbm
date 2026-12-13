@@ -38,7 +38,9 @@ package org.simpledbm.rss.api.tx;
  * pages table. Also, the container itself is closed and removed from
  * StorageManager to disallow further updates to it.
  * <p>
- * Constraints: Must not be part of the Redoable hierarchy.
+ * A drop scheduled as a post-commit action takes effect for restart
+ * analysis at transaction end. Undo of creation can also identify a
+ * deleted container in a compensation record.
  * 
  * @author Dibyendu Majumdar
  * @since 26-Aug-2005

@@ -115,7 +115,7 @@ public final class FreeSpaceManagerImpl extends BaseTransactionalModule
 
     final FreeSpaceCursorCache cursorCache = new FreeSpaceCursorCache(this);
 
-    private static final short MODULE_ID = 2;
+    static final short MODULE_ID = 2;
 
     private static final short TYPE_BASE = 20;
     static final short TYPE_HEADERPAGE = TYPE_BASE + 1;
@@ -167,6 +167,10 @@ public final class FreeSpaceManagerImpl extends BaseTransactionalModule
             "Invalid state for Free Space Cursor - attempt to access an SMP page that has not been fixed");
     static Message m_EF0007 = new Message('R', 'F', MessageType.ERROR, 7,
             "Test Condition");
+    static Message m_EF0008 = new Message('R', 'F', MessageType.ERROR, 8,
+            "Space value {0} is outside the range 0 to {1}");
+    static Message m_EF0009 = new Message('R', 'F', MessageType.ERROR, 9,
+            "Space map updates require an exclusive latch");
 
     public FreeSpaceManagerImpl(Platform platform,
             ObjectRegistry objectFactory, PageManager pageFactory,
@@ -242,6 +246,9 @@ public final class FreeSpaceManagerImpl extends BaseTransactionalModule
     }
 
     public void releaseSpaceCursor(FreeSpaceCursor fsc) {
+        if (fsc instanceof SpaceCursorImpl cursor) {
+            cursor.requireUnfixed();
+        }
         cursorCache.returnFreeSpaceCursor(fsc);
     }
 
@@ -567,7 +574,7 @@ public final class FreeSpaceManagerImpl extends BaseTransactionalModule
             UpdateHeaderPage updateHeaderPage = new UpdateHeaderPage(MODULE_ID,
                     FreeSpaceManagerImpl.TYPE_UPDATEHEADERPAGE);
             updateHeaderPage.newLastSpaceMapPage = updateHeaderPage.oldLastSpaceMapPage = hdrPage.lastSpaceMapPage;
-            updateHeaderPage.newNumberOfExtents = updateHeaderPage.oldNumberOfExtents = hdrPage.lastSpaceMapPage;
+            updateHeaderPage.oldNumberOfExtents = hdrPage.numberOfExtents;
             updateHeaderPage.newNumberOfSpaceMapPages = updateHeaderPage.oldNumberOfSpaceMapPages = hdrPage.numberOfSpaceMapPages;
 
             /* Calculate number of pages and fsips */
@@ -580,9 +587,13 @@ public final class FreeSpaceManagerImpl extends BaseTransactionalModule
             int numberOfSpaceMapPagesRequired = DivideXByYAndRoundup(
                     requiredPages, smpPage.getCount());
 
-            int startingPageNumber = currentPages;
-            // Initialize the new pages of the extent.
-            for (int pageNumber = startingPageNumber; pageNumber < requiredPages; pageNumber++) {
+            // A cache hit returns the existing page object even on a new-page
+            // fix. Format the next map only once, with its actual page type.
+            int nextMap = hdrPage.numberOfSpaceMapPages * smpPage.getCount();
+            for (int pageNumber = currentPages; pageNumber < requiredPages; pageNumber++) {
+                if (pageNumber == nextMap) {
+                    continue;
+                }
                 BufferAccessBlock bab = bufmgr.fixExclusive(new PageId(
                         containerId, pageNumber), true, dataPageType, 0);
                 try {
@@ -2043,6 +2054,13 @@ public final class FreeSpaceManagerImpl extends BaseTransactionalModule
             }
         }
 
+        final void checkValue(int value) {
+            if (value < 0 || value > fullValue()) {
+                throw new FreeSpaceManagerException(new MessageInstance(
+                        m_EF0008, value, fullValue()));
+            }
+        }
+
         final int getSpace() {
             return getAvailableLength() - OVERHEAD;
         }
@@ -2108,6 +2126,7 @@ public final class FreeSpaceManagerImpl extends BaseTransactionalModule
 
         @Override
         public final void set(int map_index, int newvalue) {
+            checkValue(newvalue);
             int offset = map_index / 4;
             int part = (map_index % 4) * 2;
 
@@ -2191,6 +2210,7 @@ public final class FreeSpaceManagerImpl extends BaseTransactionalModule
 
         @Override
         public final void set(int bit, int value) {
+            checkValue(value);
             int n = bit / ESIZE;
             int part = bit % ESIZE;
             if (value == 0) {
@@ -2377,15 +2397,18 @@ public final class FreeSpaceManagerImpl extends BaseTransactionalModule
         }
 
         final int doFindAndFixSMP(FreeSpaceChecker checker, boolean exclusive) {
-
+            requireUnfixed();
             initScan();
+            if (currentPageNumber > maxPageNumber) {
+                readHeaderPage();
+            }
 
             /* 
              * We start the search from where the last search ended. This is so that
              * we avoid searching from the beginning every time.
              */
 
-            int stopSMP = lastSMP;
+            int startPage = currentPageNumber;
 
             int numPasses = 0;
             if (currentPageNumber == FreeSpaceManagerImpl.FIRST_USER_PAGE
@@ -2424,8 +2447,8 @@ public final class FreeSpaceManagerImpl extends BaseTransactionalModule
                             "SIMPLEDBM-DEBUG: Pass=" + pass
                                     + " StartingPageNumber="
                                     + currentPageNumber + "currentSMP="
-                                    + smpPageId.getPageNumber() + " stopSMP="
-                                    + stopSMP);
+                                    + smpPageId.getPageNumber() + " startPage="
+                                    + startPage);
                 }
 
                 while (pass < numPasses) {
@@ -2456,6 +2479,10 @@ public final class FreeSpaceManagerImpl extends BaseTransactionalModule
                         }
 
                         lastPageNumber = smpPage.getLastPageNumber();
+                        // On wrap include the unvisited prefix of the starting map.
+                        if (pass == 1) {
+                            lastPageNumber = Math.min(lastPageNumber, startPage - 1);
+                        }
                         for (; currentPageNumber <= lastPageNumber
                                 && currentPageNumber <= maxPageNumber; currentPageNumber++) {
 
@@ -2485,8 +2512,15 @@ public final class FreeSpaceManagerImpl extends BaseTransactionalModule
                         }
                     }
 
+                    if (pass == 1 && currentPageNumber >= startPage) {
+                        break search;
+                    }
                     if (nextSMP > lastSMP) {
                         readHeaderPage();
+                        // Growth may have filled the old map before linking a new one.
+                        if (currentPageNumber <= lastPageNumber) {
+                            continue;
+                        }
                     } else if (nextSMP == 0) {
                         /*
                          * Bumped EOF. Refresh header.
@@ -2510,11 +2544,7 @@ public final class FreeSpaceManagerImpl extends BaseTransactionalModule
                         break;
                     }
 
-                    if (pass == 1 && (nextSMP == 0 || nextSMP > stopSMP)) {
-                        break search;
-                    } else {
-                        smpPageId = new PageId(containerId, nextSMP);
-                    }
+                    smpPageId = new PageId(containerId, nextSMP);
                 }
 
                 /*
@@ -2523,7 +2553,6 @@ public final class FreeSpaceManagerImpl extends BaseTransactionalModule
                 currentPageNumber = FreeSpaceManagerImpl.FIRST_USER_PAGE;
                 smpPageId = new PageId(containerId,
                         FreeSpaceManagerImpl.FIRST_SPACE_MAP_PAGE);
-                stopSMP = currentSMP - 1;
                 wrapCount++;
 
             }
@@ -2534,26 +2563,23 @@ public final class FreeSpaceManagerImpl extends BaseTransactionalModule
             return -1;
         }
 
-        /* (non-Javadoc)
-         * @see org.simpledbm.rss.sm.SpaceCursor#fixSpaceMapPageExclusively(int, int)
-         */
+        private void requireUnfixed() {
+            if (bab != null) {
+                throw new FreeSpaceManagerException(new MessageInstance(m_EF0005));
+            }
+        }
+
         public final void fixSpaceMapPageExclusively(int spaceMapPageNumber,
                 int pageNumber) {
-            if (bab != null) {
-                spacemgr.exceptionHandler.errorThrow(SpaceCursorImpl.class
-                        , "fixSpaceMapPageExclusively",
-                        new SimpleDBMException(new MessageInstance(m_EF0005)));
-            }
+            requireUnfixed();
             PageId smpPageId = new PageId(containerId, spaceMapPageNumber);
             bab = spacemgr.bufmgr.fixExclusive(smpPageId, false, -1, 0);
-            SpaceMapPageImpl smpPage = (SpaceMapPageImpl) bab.getPage();
-            if (!smpPage.contains(pageNumber)) {
-                bab.unfix();
-                bab = null;
+            if (!(bab.getPage() instanceof SpaceMapPageImpl map) || !map.contains(pageNumber)) {
+                unfixCurrentSpaceMapPage();
                 spacemgr.exceptionHandler.errorThrow(SpaceCursorImpl.class
                         , "fixSpaceMapPageExclusively",
                         new FreeSpaceManagerException(new MessageInstance(
-                                m_EF0004, pageNumber, smpPage)));
+                                m_EF0004, pageNumber, smpPageId)));
             }
             currentSMP = spaceMapPageNumber;
             currentPageNumber = pageNumber;
@@ -2592,16 +2618,26 @@ public final class FreeSpaceManagerImpl extends BaseTransactionalModule
             doUpdateAndLogRedoOnly(trx, pageNumber, value);
         }
 
+        private SpaceMapPageImpl checkUpdate(int pageNumber, int value) {
+            if (bab == null) {
+                throw new FreeSpaceManagerException(new MessageInstance(m_EF0006));
+            }
+            if (!bab.isLatchedExclusively()) {
+                throw new FreeSpaceManagerException(new MessageInstance(m_EF0009));
+            }
+            SpaceMapPageImpl page = (SpaceMapPageImpl) bab.getPage();
+            if (!page.contains(pageNumber)) {
+                throw new FreeSpaceManagerException(new MessageInstance(m_EF0004, pageNumber, page));
+            }
+            page.checkValue(value);
+            return page;
+        }
+
         final void doUpdateAndLogRedoOnly(Transaction trx, int pageNumber,
                 int value) {
-            if (bab == null) {
-                spacemgr.exceptionHandler.errorThrow(SpaceCursorImpl.class
-                        , "doUpdateAndLogRedoOnly",
-                        new SimpleDBMException(new MessageInstance(m_EF0006)));
-            }
+            Page page = checkUpdate(pageNumber, value);
             UpdateSpaceMapPage updateSpaceMapLog = new UpdateSpaceMapPage(
                     MODULE_ID, FreeSpaceManagerImpl.TYPE_UPDATESPACEMAPPAGE);
-            Page page = bab.getPage();
             updateSpaceMapLog.setPageNumber(pageNumber);
             updateSpaceMapLog.setSpaceValue(value);
             Lsn lsn = trx.logInsert(page, updateSpaceMapLog);
@@ -2619,15 +2655,10 @@ public final class FreeSpaceManagerImpl extends BaseTransactionalModule
 
         final void doUpdateAndLogUndoably(Transaction trx, int pageNumber,
                 int value) {
-            if (bab == null) {
-                spacemgr.exceptionHandler.errorThrow(SpaceCursorImpl.class
-                        , "doUpdateAndLogUndoably",
-                        new SimpleDBMException(new MessageInstance(m_EF0006)));
-            }
+            SpaceMapPageImpl page = checkUpdate(pageNumber, value);
             UndoableUpdateSpaceMapPage updateSpaceMapLog = new UndoableUpdateSpaceMapPage(
                     MODULE_ID,
                     FreeSpaceManagerImpl.TYPE_UNDOABLEUPDATESPACEMAPPAGE);
-            SpaceMapPageImpl page = (SpaceMapPageImpl) bab.getPage();
             updateSpaceMapLog.pageNumber = pageNumber;
             updateSpaceMapLog.spaceValue = value;
             updateSpaceMapLog.oldSpaceValue = page.getSpaceBits(pageNumber);

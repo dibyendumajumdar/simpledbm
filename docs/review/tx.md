@@ -99,9 +99,8 @@ mvn -B -o -f build/pom.xml -pl :simpledbm-rss -am test
   end should resolve for local transactions before changing the protocol.
   See [WAL-005 and WAL-006](wal.md#risks-to-reproduce) for physical
   durability and checkpoint publication tests.
-- In `fsm`, interrupt an actual file drop between deletion and durable
-  acknowledgment. Reopening a missing checkpoint container before the
-  pending action runs needs specific testing. Also test container ID reuse.
+- [FSM-005 and FSM-006](fsm.md#container-recovery) cover interrupted
+  physical deletion, completed drops, ID reuse and bootstrap page redo.
 - A B-tree split fixes the new sibling before logging and marks both
   siblings with the split LSN. Exercise a checkpoint between the two
   calls to `setDirty` during the index review.

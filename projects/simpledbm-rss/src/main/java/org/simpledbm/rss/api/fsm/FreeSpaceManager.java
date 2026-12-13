@@ -85,7 +85,8 @@ public interface FreeSpaceManager {
 
     /**
      * Adds a new extent to the container. New free space map pages will be
-     * added if necessary.
+     * added if necessary. Release any fixed space map before extending.
+     * A completed extension survives rollback of the calling transaction.
      * <p>
      * Precondition: caller must hold a shared lock on the container ID.
      * 
@@ -119,16 +120,14 @@ public interface FreeSpaceManager {
     public FreeSpaceCursor getPooledSpaceCursor(int containerId);
 
     /**
-     * Returns a space cursor to the pool.
+     * Returns a space cursor to the pool. Unfix its current map first.
      */
     public void releaseSpaceCursor(FreeSpaceCursor fsc);
 
     /**
-     * Opens a scan of all the pages within the container that are marked
-     * non-empty. Scan will return pages in order from the beginning of the
-     * container. Note that the scan may return non data pages; the caller must
-     * check the page type before attempting to modify or access a page's
-     * content.
+     * Opens an ordered scan starting after the header and first map.
+     * Check each page's type and contents. A scan may return empty pages
+     * and subsequent map pages.
      */
     public FreeSpaceScan openScan(int containerId);
 }

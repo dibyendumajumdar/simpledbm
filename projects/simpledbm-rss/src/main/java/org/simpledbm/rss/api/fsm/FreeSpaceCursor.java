@@ -37,6 +37,10 @@ import org.simpledbm.rss.api.tx.Transaction;
  * Interface for searching and updating free space information within a Storage
  * Container. Maintains a "current" space map page, and provides methods for
  * updating space allocation data within the current space map page.
+ * A cursor owns at most one fixed map. Unfix it before searching again,
+ * fixing another map, extending the container or returning the cursor.
+ * Both logged updates require an exclusive fix. They reject out-of-range
+ * values and pages outside the map before writing a log record.
  */
 public interface FreeSpaceCursor {
 
