@@ -51,23 +51,21 @@ public interface IndexScan {
      * <p>
      * After fetching an index row, typically, data must be fetched from
      * associated tuple container. Locks obtained by the fetch protect such
-     * access. After tuple has been fetched, caller must invoke
-     * {@link #fetchCompleted(boolean)} to ensure that locks are released in
-     * certain lock isolation modes. Failure to do so will cause extra locking.
+     * access. Read committed and cursor stability release the current
+     * read lock when the scan advances or closes. Repeatable read and
+     * serializable retain shared protection on returned rows. Only
+     * serializable retains shared protection on the end marker.
+     * A rollback to a cursor-saving savepoint made before this scan
+     * opened ends the scan.
      */
     public boolean fetchNext();
 
     /**
-     * In certain isolation modes, releases locks acquired by
-     * {@link #fetchNext()}. Must be invoked after the data from associated
-     * tuple container has been fetched.
-     * <p>
-     * If the argument matched is set to false, the scan is assumed to have
-     * reached end of file. The next call to fetchNext() will return false.
-     * 
-     * @param matched If set to true indicates that the key satisfies search
-     *            query
-     * @deprecated
+     * Retained for compatibility. The B-tree scan ignores this call.
+     *
+     * @param matched ignored
+     * @deprecated Advance with {@link #fetchNext()} or call {@link #close()}
+     *             when the desired range ends.
      */
     public void fetchCompleted(boolean matched);
 

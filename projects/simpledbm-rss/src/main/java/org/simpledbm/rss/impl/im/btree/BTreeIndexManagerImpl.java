@@ -3031,24 +3031,6 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
                 bcursor.unfixP();
                 bcursor.unfixR();
 
-                // Delay for testing
-                // FIXME At present we use a crude mechanism to decide whether to introduce an artificial delay
-                if (Thread.currentThread().getName().equals(
-                        "TestingInsertRestartDueToKeyRangeModification")) {
-                    try {
-                        Thread.sleep(2 * 1000);
-                    } catch (InterruptedException e1) {
-                        // TODO Auto-generated catch block
-                        e1.printStackTrace();
-                    }
-                }
-
-                /*
-                 * Wait unconditionally for the other transaction to finish
-                 */
-                // trx.acquireLock(nextItem.getLocation(), mode, LockDuration.INSTANT_DURATION);
-                // Above looks like an error as lock duration is hard coded???
-                // FIXME What if this lock attempt fails due to deadlock - must ensure proper cleanup.
                 tracer.event(96, nextItem.getLocation().getContainerId(),
                         nextItem.getLocation().getX(), nextItem.getLocation()
                                 .getY());
@@ -3178,13 +3160,7 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
                                  * We have obtained the lock. We need to double check that the key
                                  * still exists.
                                  */
-                                PageId rootPageId = new PageId(containerId,
-                                        BTreeIndexManagerImpl.ROOT_PAGE_NUMBER);
-                                tracer.event(106);
-                                tracer.event(107, rootPageId.getContainerId(),
-                                        rootPageId.getPageNumber());
-                                bcursor.setP(btreeMgr.bufmgr.fixForUpdate(
-                                        rootPageId, 0));
+                                // Traversal fixes the root and owns its latch.
                                 sr = doInsertTraverse(trx, bcursor);
                             }
                             if (sr.exactMatch
@@ -3687,12 +3663,6 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
                     trx.acquireLockNowait(sr.item.getLocation(),
                             icursor.lockMode, LockDuration.MANUAL_DURATION);
 
-                    /*
-                     * FIXME - If isolationMode is READ_COMMITTED and the current
-                     * key does not match search criteria (NOT FOUND), then we 
-                     * should release the lock on the key here.
-                     * At present this is handled by closing the scan.
-                     */
                     return saveCursorState(icursor, sr);
                 } catch (LockException e) {
 
@@ -3717,15 +3687,10 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
                     icursor.bcursor.setSearchKey(icursor.currentKey);
                     readModeTraverse(icursor.bcursor);
                     SearchResult sr1 = doSearchAtLeafLevel(icursor);
-                    // FIXME - can sr1.item be null here?
-                    if (sr1.item.equals(sr.item)) {
-                        // we found the same key again
-                        /*
-                         * FIXME - If isolationMode is READ_COMMITTED and the current
-                         * key does not match search criteria (NOT FOUND), then we 
-                         * should release the lock on the key here.
-                         * At present this is handled by closing the scan.
-                         */
+                    // On a unique index, equal keys may now refer to different
+                    // rows. Only the original location is protected by our lock.
+                    if (sr1.item.equals(sr.item)
+                            && sr1.item.getLocation().equals(sr.item.getLocation())) {
                         return saveCursorState(icursor, sr1);
                     }
                     /*
@@ -3800,12 +3765,6 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
         IndexItem currentKey;
 
         /**
-         * Saved reference to previous key - used to release lock on previous
-         * key in certain Isolation modes.
-         */
-        IndexItem previousKey;
-
-        /**
          * Cached value of {@link SearchResult#k}. If the last page we were at
          * hasn't changed, then we can use the cached value to avoid searching
          * the page.
@@ -3833,9 +3792,7 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
         final BTreeImpl btree;
 
         /**
-         * Indicates whether we have reached end of file. Also set when
-         * {@link #fetchCompleted(boolean)} is invoked with an argument of
-         * false.
+         * Set when the scan reaches the logical maximum.
          */
         private boolean eof = false;
 
@@ -3851,7 +3808,9 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
          */
         int scanMode = 0;
 
-        int stateFetchCompleted = 0;
+        // The initial search location is supplied by the caller. It is
+        // never a lock that this cursor can release.
+        private boolean hasCurrentLock;
 
         static final int SCAN_FETCH_GREATER_OR_EQUAL = 1;
 
@@ -3864,7 +3823,6 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
             this.trx = trx;
             this.startKey = startKey;
             this.currentKey = startKey; // initial search key
-            this.previousKey = null;
             this.fetchCount = 0;
             this.lockMode = lockMode;
             this.scanMode = SCAN_FETCH_GREATER_OR_EQUAL;
@@ -3875,103 +3833,42 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
          * @see org.simpledbm.rss.api.im.IndexScan#fetchNext()
          */
         public final boolean fetchNext() {
-            if (stateFetchCompleted != 0) {
-                //            	btree.btreeMgr.log.warn(
-                //                    getClass().getName(),
-                //                    "close",
-                //                    "fetchCompleted() has not been called after fetchNext()");
-                fetchCompleted();
+            if (isEof()) {
+                return false;
             }
-            if (!isEof()) {
-                if (scanMode == SCAN_FETCH_GREATER) {
-                    /*
-                     * scanMode == SCAN_FETCH_GREATER_OR_EQUAL is set initially before the
-                     * first fetch. It is also set when the cursor has been restored and a
-                     * rescan is needed to set the current key. In both these cases, previousKey is
-                     * not meaningful.
-                     */
-                    previousKey = currentKey;
-                }
-                if (previousKey != null) {
-                    if (trx.getIsolationMode() == IsolationMode.CURSOR_STABILITY) {
-                        LockMode lockMode = trx.hasLock(previousKey
-                                .getLocation());
-                        if (lockMode == LockMode.SHARED
-                                || lockMode == LockMode.UPDATE) {
-                            if (btree.btreeMgr.log.isDebugEnabled()) {
-                                btree.btreeMgr.log.debug(getClass(),
-                                        IndexCursorImpl.class.getName()
-                                                + ".fetchNext",
-                                        "SIMPLEDBM-DEBUG: Releasing lock on previous row "
-                                                + previousKey.getLocation());
-                            }
-                            trx.releaseLock(previousKey.getLocation());
-                        }
-                    } else if ((trx.getIsolationMode() == IsolationMode.REPEATABLE_READ || trx
-                            .getIsolationMode() == IsolationMode.SERIALIZABLE)
-                            && lockMode == LockMode.UPDATE) {
-                        /*
-                         * This is an update mode cursor.
-                         * In RR/SR mode, we need to downgrade UPDATE mode lock to SHARED lock when the cursor moves
-                         * to the next row.
-                         */
-                        LockMode lockMode = trx.hasLock(previousKey
-                                .getLocation());
-                        if (lockMode == LockMode.UPDATE) {
-                            if (btree.btreeMgr.log.isDebugEnabled()) {
-                                btree.btreeMgr.log.debug(getClass(),
-                                        IndexCursorImpl.class.getName()
-                                                + ".fetchNext",
-                                        "SIMPLEDBM-DEBUG: Downgrading lock on previous row "
-                                                + previousKey.getLocation()
-                                                + " to " + LockMode.SHARED);
-                            }
-                            trx.downgradeLock(previousKey.getLocation(),
-                                    LockMode.SHARED);
-                        }
-                    }
-                }
+            finishPosition();
+            try {
                 btree.fetch(trx, this);
-                if (!isEof()) {
-                    stateFetchCompleted = 1;
-                }
-                return !isEof();
+            } catch (RuntimeException e) {
+                // A search may have reached infinity before a lock wait failed.
+                setEof(false);
+                throw e;
             }
-            return false;
+            hasCurrentLock = true;
+            if (isEof()) {
+                finishPosition();
+            }
+            return !isEof();
         }
 
-        private void fetchCompleted() {
-            /*
-             * This method is invoked after the data from tuple container has been
-             * read. Its main purpose is to release locks in read committed or cursor stability mode.
-             */
-            stateFetchCompleted = 0;
-            //            if (!matched && !isEof()) {
-            //                setEof(true);
-            //            }
-            if (currentKey != null) {
-                boolean releaseLock = false;
-                if (trx.getIsolationMode() == IsolationMode.CURSOR_STABILITY
-                        || trx.getIsolationMode() == IsolationMode.REPEATABLE_READ) {
-                    if (isEof()) {
-                        releaseLock = true;
-                    }
-                } else if (trx.getIsolationMode() == IsolationMode.READ_COMMITTED) {
-                    releaseLock = true;
+        private void finishPosition() {
+            if (!hasCurrentLock) {
+                return;
+            }
+            hasCurrentLock = false;
+            IsolationMode mode = trx.getIsolationMode();
+            Location row = currentKey.getLocation();
+            if (mode == IsolationMode.READ_COMMITTED
+                    || mode == IsolationMode.CURSOR_STABILITY
+                    || (isEof() && mode == IsolationMode.REPEATABLE_READ)) {
+                LockMode held = trx.hasLock(row);
+                if (held == LockMode.SHARED || held == LockMode.UPDATE) {
+                    trx.releaseLock(row);
                 }
-                if (releaseLock) {
-                    LockMode lockMode = trx.hasLock(currentKey.getLocation());
-                    if (lockMode == LockMode.SHARED
-                            || lockMode == LockMode.UPDATE) {
-                        trx.releaseLock(currentKey.getLocation());
-                    }
-                } else if (isEof()) {
-                    LockMode lockMode = trx.hasLock(currentKey.getLocation());
-                    if (lockMode == LockMode.UPDATE) {
-                        trx.downgradeLock(currentKey.getLocation(),
-                                LockMode.SHARED);
-                    }
-                }
+            } else if (lockMode == LockMode.UPDATE
+                    && (mode == IsolationMode.REPEATABLE_READ || mode == IsolationMode.SERIALIZABLE)
+                    && trx.hasLock(row) == LockMode.UPDATE) {
+                trx.downgradeLock(row, LockMode.SHARED);
             }
         }
 
@@ -3980,50 +3877,10 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
 
         public final void close() {
             trx.unregisterTransactionalCursor(this);
-            SimpleDBMException ex = null;
-
-            // Following is needed because in the not found scenario,
-            // fetchCompleted will not be called.
             try {
-                if (currentKey != null) {
-                    if (trx.getIsolationMode() == IsolationMode.READ_COMMITTED
-                            || trx.getIsolationMode() == IsolationMode.CURSOR_STABILITY
-                            || (isEof() && trx.getIsolationMode() == IsolationMode.REPEATABLE_READ)) {
-                        LockMode lockMode = trx.hasLock(currentKey
-                                .getLocation());
-                        if (lockMode == LockMode.SHARED
-                                || lockMode == LockMode.UPDATE) {
-                            if (btree.btreeMgr.log.isDebugEnabled()) {
-                                btree.btreeMgr.log
-                                        .debug(
-                                                getClass(),
-                                                this.getClass().getName()
-                                                        + ".close",
-                                                "SIMPLEDBM-DEBUG: Releasing lock on current row "
-                                                        + currentKey
-                                                                .getLocation()
-                                                        + " because isolation mode = CS or RC or (RR and EOF) and mode = SHARED or UPDATE");
-                            }
-                            trx.releaseLock(currentKey.getLocation());
-                        }
-                    }
-                }
-            } catch (SimpleDBMException e) {
-                ex = e;
-            }
-
-            try {
+                finishPosition();
+            } finally {
                 bcursor.unfixAll();
-            } catch (SimpleDBMException e) {
-                if (ex == null) {
-                    ex = e;
-                }
-            }
-            if (ex != null) {
-                throw ex;
-            }
-            if (stateFetchCompleted != 0) {
-                // btree.btreeMgr.log.warn(getClass().getName(), "close", btree.po.getMessageCatalog().getMessage("WB0011"));
             }
         }
 
@@ -4056,12 +3913,24 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
                         "SIMPLEDBM-DEBUG: Rollback to savepoint is restoring state to "
                                 + cs);
             }
+            finishPosition();
+            if (cs == null) {
+                // The scan was opened after this savepoint. There is no
+                // saved position to which it can safely return.
+                currentKey = null;
+                setEof(true);
+                return;
+            }
             currentKey = cs.currentKey;
-            previousKey = cs.previousKey;
             startKey = cs.searchKey;
             pageId = cs.pageId;
             pageLsn = cs.pageLsn;
             setEof(cs.eof);
+            if (cs.eof) {
+                fetchCount = cs.fetchCount;
+                scanMode = cs.scanMode;
+                return;
+            }
             /*
              * If scan mode is SCAN_FETCH_GREATER it means that
              * the crsor had fetched rows prior to being saved. So we
@@ -4103,7 +3972,6 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
         static final class CursorState {
             final IndexCursorImpl scan;
             final IndexItem currentKey;
-            final IndexItem previousKey;
             final IndexItem searchKey;
             final PageId pageId;
             final Lsn pageLsn;
@@ -4117,11 +3985,6 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
                     this.currentKey = new IndexItem(scan.currentKey);
                 } else {
                     this.currentKey = null;
-                }
-                if (scan.previousKey != null) {
-                    this.previousKey = new IndexItem(scan.previousKey);
-                } else {
-                    this.previousKey = null;
                 }
                 if (scan.startKey != null) {
                     this.searchKey = new IndexItem(scan.startKey);

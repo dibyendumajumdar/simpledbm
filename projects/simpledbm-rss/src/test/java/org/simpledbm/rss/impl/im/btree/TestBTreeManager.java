@@ -37,11 +37,10 @@ import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Properties;
 import java.util.StringTokenizer;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.locks.Condition;
-import java.util.concurrent.locks.Lock;
-import java.util.concurrent.locks.ReentrantLock;
 
 import junit.framework.Test;
 import junit.framework.TestSuite;
@@ -98,7 +97,6 @@ import org.simpledbm.rss.impl.im.btree.BTreeIndexManagerImpl.IndexItemFactory;
 import org.simpledbm.rss.impl.im.btree.BTreeIndexManagerImpl.LoadPageOperation;
 import org.simpledbm.rss.impl.im.btree.BTreeIndexManagerImpl.SearchResult;
 import org.simpledbm.rss.impl.latch.LatchFactoryImpl;
-import org.simpledbm.rss.impl.locking.LockEventListener;
 import org.simpledbm.rss.impl.locking.LockManagerFactoryImpl;
 import org.simpledbm.rss.impl.locking.LockManagerImpl;
 import org.simpledbm.rss.impl.locking.util.DefaultLockAdaptor;
@@ -1359,113 +1357,63 @@ public class TestBTreeManager extends BaseTestCase {
         }
     }
 
-    boolean t1Failed = false;
-    boolean t2Failed = false;
+    private static CountDownLatch watchWait(BTreeDB db, Location row, LockMode expected) {
+        CountDownLatch waiting = new CountDownLatch(1);
+        db.lockmgr.addLockEventListener((owner, lockable, mode) -> {
+            if (expected == mode && row.equals(lockable)) {
+                waiting.countDown();
+            }
+        });
+        return waiting;
+    }
 
-    /**
-     * In this test, a delete is started on one thread, and on aother thread, a
-     * concurrent insert is started. The test should have following behaviour.
-     * The insert should wait for the outcome of the delete. If the delete
-     * commits, the insert should successfully proceed. If the delete aborts,
-     * the insert should fail with unique constraint violation error.
-     */
-    void doDeleteInsertThreads(final boolean testUnique,
-            final boolean commitDelete, final String k, final String loc,
-            final String deleteResult, final String insertResult)
-            throws Exception {
-        final BTreeDB db = new BTreeDB(platform, false);
-        final boolean testingUniqueIndex = testUnique;
-        try {
-            final Thread t1 = new Thread(new Runnable() {
-                public void run() {
+    private static void awaitWait(CountDownLatch waiting) throws InterruptedException {
+        assertTrue("Expected lock wait did not occur", waiting.await(10, TimeUnit.SECONDS));
+    }
+
+    void doDeleteInsertThreads(boolean commitDelete, String k, String loc,
+            String deleteResult, String insertResult) throws Exception {
+        BTreeDB db = new BTreeDB(platform, false);
+        try (var worker = Executors.newSingleThreadExecutor()) {
+            Location row = new RowLocation(loc);
+            IndexKey key = new StringKey(k);
+            CountDownLatch waiting = watchWait(db, row, LockMode.EXCLUSIVE);
+            Transaction deleter = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            Future<?> insert;
+            boolean ready = false;
+            try {
+                deleter.acquireLock(row, LockMode.EXCLUSIVE, LockDuration.COMMIT_DURATION);
+                db.btreeMgr.getIndex(deleter, 1).delete(deleter, key, row);
+                doValidateTree(db, deleteResult);
+                insert = worker.submit(() -> {
+                    Transaction trx = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+                    boolean success = false;
                     try {
-                        final BTreeImpl btree = db.btreeMgr.getBTreeImpl(1,
-                                TYPE_STRINGKEYFACTORY, TYPE_ROWLOCATIONFACTORY,
-                                testingUniqueIndex);
-                        IndexKeyFactory keyFactory = (IndexKeyFactory) db.objectFactory
-                                .getSingleton(TYPE_STRINGKEYFACTORY);
-                        LocationFactory locationFactory = (LocationFactory) db.objectFactory
-                                .getSingleton(TYPE_ROWLOCATIONFACTORY);
-                        IndexKey key = keyFactory.parseIndexKey(1, k);
-                        Location location = locationFactory.newLocation(loc);
-                        Transaction trx = db.trxmgr
-                                .begin(IsolationMode.SERIALIZABLE);
-                        boolean okay = false;
-                        try {
-                            // System.out.println("--> DELETING KEY");
-                            btree.delete(trx, key, location);
-                            if (deleteResult != null)
-                                doValidateTree(db, deleteResult);
-                            Thread.sleep(2000);
-                            okay = true;
-                        } finally {
-                            if (okay && commitDelete)
-                                trx.commit();
-                            else {
-                                trx.abort();
-                            }
-                            t1Failed = false;
+                        IndexContainer index = db.btreeMgr.getIndex(trx, 1);
+                        trx.acquireLock(row, LockMode.EXCLUSIVE, LockDuration.COMMIT_DURATION);
+                        if (commitDelete) {
+                            index.insert(trx, key, row);
+                            doValidateTree(db, insertResult);
+                            success = true;
+                        } else {
+                            org.junit.Assert.assertThrows(UniqueConstraintViolationException.class,
+                                    () -> index.insert(trx, key, row));
                         }
-                    } catch (Exception e) {
-                        e.printStackTrace();
+                    } finally {
+                        if (success) trx.commit();
+                        else trx.abort();
                     }
-                }
-            }, "T1");
-
-            final Thread t2 = new Thread(new Runnable() {
-                public void run() {
-                    try {
-                        final BTreeImpl btree = db.btreeMgr.getBTreeImpl(1,
-                                TYPE_STRINGKEYFACTORY, TYPE_ROWLOCATIONFACTORY,
-                                testingUniqueIndex);
-                        IndexKeyFactory keyFactory = (IndexKeyFactory) db.objectFactory
-                                .getSingleton(TYPE_STRINGKEYFACTORY);
-                        LocationFactory locationFactory = (LocationFactory) db.objectFactory
-                                .getSingleton(TYPE_ROWLOCATIONFACTORY);
-                        IndexKey key = keyFactory.parseIndexKey(1, k);
-                        Location location = locationFactory.newLocation(loc);
-                        Transaction trx = db.trxmgr
-                                .begin(IsolationMode.SERIALIZABLE);
-                        boolean okay = false;
-                        try {
-                            // System.out.println("--> INSERTING KEY");
-                            btree.insert(trx, key, location);
-                            if (insertResult != null)
-                                doValidateTree(db, insertResult);
-                            okay = true;
-                            if (commitDelete) {
-                                // System.out.println("Setting t2Failed to
-                                // false");
-                                t2Failed = false;
-                            }
-                        } finally {
-                            if (okay /* && commit */) {
-                                trx.commit();
-                            } else {
-                                trx.abort();
-                            }
-                        }
-                    } catch (Exception e) {
-                        if (!commitDelete
-                                && e instanceof UniqueConstraintViolationException) {
-                            t2Failed = false;
-                        }
-                        e.printStackTrace();
-                    }
-                }
-            }, "T2");
-
-            t1Failed = true;
-            t2Failed = true;
-            t1.start();
-            Thread.sleep(1000);
-            t2.start();
-            t1.join();
-            t2.join();
-            assertTrue(!t1.isAlive());
-            assertTrue(!t2.isAlive());
-            assertTrue(!t2Failed);
+                    return null;
+                });
+                awaitWait(waiting);
+                ready = true;
+            } finally {
+                if (ready && commitDelete) deleter.commit();
+                else deleter.abort();
+            }
+            insert.get(10, TimeUnit.SECONDS);
         } finally {
+            db.lockmgr.clearLockEventListeners();
             db.shutdown();
         }
     }
@@ -1566,21 +1514,11 @@ public class TestBTreeManager extends BaseTestCase {
             boolean okay = false;
             IndexScan scan = btree.openScan(trx, key, location, false);
             try {
-                // System.out.println("--> SCANNING TREE {");
                 int i = 0;
                 while (scan.fetchNext()) {
-                    if (result != null) {
-                        assertEquals(result[i].getKey(), scan.getCurrentKey()
-                                .toString());
-                        assertEquals(result[i].getLocation(), scan
-                                .getCurrentLocation().toString());
-                        i++;
-                    }
-                    scan.fetchCompleted(true);
-                    // System.out.println("new ScanResult(\"" +
-                    // scan.getCurrentKey() + "\", \"" +
-                    // scan.getCurrentLocation() + "\"),");
+                    checkScanRow(scan, result[i++]);
                 }
+                checkScanEnd(scan, i, result);
             } finally {
                 scan.close();
                 if (okay && commit)
@@ -1852,553 +1790,159 @@ public class TestBTreeManager extends BaseTestCase {
         }
     }
 
-    /**
-     * Starts two threads. First thread starts a delete on a key and then goes
-     * to sleep. Second thread scans the tree, and blocks when it reaches the
-     * deleted key. The delete thread resumes and commits the delete. This lets
-     * the scan thread continue and finish the scan.
-     */
-    void doDeleteAndScanThreads(final boolean testUnique, final boolean commit,
-            final String k, final String loc, final ScanResult[] result)
-            throws Exception {
-        final BTreeDB db = new BTreeDB(platform, false);
-        final boolean testingUniqueIndex = testUnique;
-        final Lock lock = new ReentrantLock();
-        final Condition deleted = lock.newCondition();
-        final Condition lockWaitStarted = lock.newCondition();
-        final LockEventListener listener = new LockEventListener() {
-            public void beforeLockWait(Object owner, Object lockable,
-                    LockMode mode) {
-                // System.out.println("LOCK WAIT STARTED");
-                lock.lock();
-                lockWaitStarted.signal();
-                lock.unlock();
-            }
-        };
-        try {
-            Thread t1 = new Thread(new Runnable() {
-                public void run() {
-                    try {
-                        final BTreeImpl btree = db.btreeMgr.getBTreeImpl(1,
-                                TYPE_STRINGKEYFACTORY, TYPE_ROWLOCATIONFACTORY,
-                                testingUniqueIndex);
-                        IndexKeyFactory keyFactory = (IndexKeyFactory) db.objectFactory
-                                .getSingleton(TYPE_STRINGKEYFACTORY);
-                        LocationFactory locationFactory = (LocationFactory) db.objectFactory
-                                .getSingleton(TYPE_ROWLOCATIONFACTORY);
-                        IndexKey key = keyFactory.parseIndexKey(1, k);
-                        Location location = locationFactory.newLocation(loc);
-                        // Allow the main thread to enter lock wait
-                        Thread.sleep(100);
-                        Transaction trx = db.trxmgr
-                                .begin(IsolationMode.SERIALIZABLE);
-                        boolean okay = false;
-                        try {
-                            // System.out.println("--> DELETING KEY [" + k + ","
-                            // + loc + "]");
-                            btree.delete(trx, key, location);
-                            lock.lock();
-                            try {
-                                deleted.signal();
-                                // System.out.println("Awaiting
-                                // lockWaitStarted");
-                                long n = lockWaitStarted
-                                        .awaitNanos(TimeUnit.NANOSECONDS
-                                                .convert(2, TimeUnit.SECONDS));
-                                assertFalse(n <= 0);
-                                // System.out.println("Received lockWaitStarted
-                                // signal");
-                            } finally {
-                                lock.unlock();
-                            }
-                            // Thread.sleep(5000);
-                            okay = true;
-                        } finally {
-                            if (okay && commit) {
-                                // System.out.println("--> COMMITTING DELETE OF
-                                // KEY [" + k + "," + loc + "]");
-                                trx.commit();
-                            } else {
-                                // System.out.println("--> ABORTING DELETE OF
-                                // KEY [" + k + "," + loc + "]");
-                                trx.abort();
-                            }
-                        }
-                    } catch (Exception e) {
-                        e.printStackTrace();
-                        t1Failed = true;
-                    }
-                }
-            }, "T1");
+    private void checkScanRow(IndexScan scan, ScanResult expected) {
+        assertEquals(expected.getKey(), scan.getCurrentKey().toString());
+        assertEquals(expected.getLocation(), scan.getCurrentLocation().toString());
+    }
 
-            Thread t2 = new Thread(new Runnable() {
-                public void run() {
-                    try {
-                        final BTreeImpl btree = db.btreeMgr.getBTreeImpl(1,
-                                TYPE_STRINGKEYFACTORY, TYPE_ROWLOCATIONFACTORY,
-                                testingUniqueIndex);
-                        IndexKeyFactory keyFactory = (IndexKeyFactory) db.objectFactory
-                                .getSingleton(TYPE_STRINGKEYFACTORY);
-                        LocationFactory locationFactory = (LocationFactory) db.objectFactory
-                                .getSingleton(TYPE_ROWLOCATIONFACTORY);
-                        IndexKey key = keyFactory.parseIndexKey(1, "a1");
-                        Location location = locationFactory.newLocation("10");
-                        Transaction trx = db.trxmgr
-                                .begin(IsolationMode.SERIALIZABLE);
-                        boolean okay = false;
-                        IndexScan scan = btree.openScan(trx, key, location,
-                                false);
-                        db.lockmgr.addLockEventListener(listener);
-                        try {
-                            // System.out.println("--> SCANNING TREE");
-                            int i = 0;
-                            while (scan.fetchNext()) {
-                                if (result != null) {
-                                    assertEquals(result[i].getKey(), scan
-                                            .getCurrentKey().toString());
-                                    assertEquals(result[i].getLocation(), scan
-                                            .getCurrentLocation().toString());
-                                    i++;
-                                }
-                                scan.fetchCompleted(true);
-                                if (scan.isEof()) {
-                                    break;
-                                }
-                            }
-                        } finally {
-                            db.lockmgr.clearLockEventListeners();
-                            scan.close();
-                            if (okay && commit)
-                                trx.commit();
-                            else {
-                                trx.abort();
-                            }
-                        }
-                    } catch (Exception e) {
-                        e.printStackTrace();
-                        t2Failed = true;
-                    }
-                }
-            }, "T2");
+    private void checkScanEnd(IndexScan scan, int count, ScanResult[] result) {
+        // The fixture includes the sentinel, which is never returned as a row.
+        assertTrue(scan.isEof());
+        assertEquals(result.length - 1, count);
+        checkScanRow(scan, result[count]);
+    }
 
-            t1Failed = false;
-            t2Failed = false;
-            t1.start();
-            lock.lock();
+    void doDeleteAndScanThreads(boolean commit, ScanResult[] result) throws Exception {
+        BTreeDB db = new BTreeDB(platform, false);
+        try (var worker = Executors.newSingleThreadExecutor()) {
+            // The missing f3 is protected by the delete's next-key lock on f4.
+            CountDownLatch waiting = watchWait(db, new RowLocation("64"), LockMode.SHARED);
+            Transaction deleter = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            Future<?> reader;
+            boolean ready = false;
             try {
-                long n = deleted.awaitNanos(TimeUnit.NANOSECONDS.convert(2,
-                        TimeUnit.SECONDS));
-                assertFalse(n <= 0);
-            } finally {
-                lock.unlock();
-            }
-            // System.out.println("PROCEEDING");
-            // Thread.sleep(1000);
-            t2.start();
-            t1.join();
-            t2.join();
-            assertTrue(!t1.isAlive());
-            assertTrue(!t2.isAlive());
-            assertFalse(t1Failed);
-            assertFalse(t2Failed);
-        } finally {
-            db.shutdown();
-        }
-    }
-
-    void doScanAndDeleteThreads(final boolean testUnique, final boolean commit,
-            final String k, final String loc, final ScanResult[] result)
-            throws Exception {
-        final BTreeDB db = new BTreeDB(platform, false);
-        final boolean testingUniqueIndex = testUnique;
-        final Lock lock = new ReentrantLock();
-        final Condition lockWaitStarted = lock.newCondition();
-        final LockEventListener listener = new LockEventListener() {
-            public void beforeLockWait(Object owner, Object lockable,
-                    LockMode mode) {
-                // System.out.println("LOCK WAIT STARTED");
-                lock.lock();
-                try {
-                    lockWaitStarted.signal();
-                } finally {
-                    lock.unlock();
-                }
-            }
-        };
-        try {
-            final Thread t1 = new Thread(new Runnable() {
-                public void run() {
+                Location row = new RowLocation("63");
+                deleter.acquireLock(row, LockMode.EXCLUSIVE, LockDuration.COMMIT_DURATION);
+                db.btreeMgr.getIndex(deleter, 1).delete(deleter, new StringKey("f3"), row);
+                reader = worker.submit(() -> {
+                    Transaction trx = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
                     try {
-                        final BTreeImpl btree = db.btreeMgr.getBTreeImpl(1,
-                                TYPE_STRINGKEYFACTORY, TYPE_ROWLOCATIONFACTORY,
-                                testingUniqueIndex);
-                        IndexKeyFactory keyFactory = (IndexKeyFactory) db.objectFactory
-                                .getSingleton(TYPE_STRINGKEYFACTORY);
-                        LocationFactory locationFactory = (LocationFactory) db.objectFactory
-                                .getSingleton(TYPE_ROWLOCATIONFACTORY);
-                        IndexKey key = keyFactory.parseIndexKey(1, k);
-                        Location location = locationFactory.newLocation(loc);
-                        Transaction trx = db.trxmgr
-                                .begin(IsolationMode.SERIALIZABLE);
-                        boolean okay = false;
+                        IndexScan scan = db.btreeMgr.getIndex(trx, 1).openScan(trx, null, null, false);
                         try {
-                            // System.out.println("--> DELETING KEY [" + k + ","
-                            // + loc + "]");
-                            db.lockmgr.addLockEventListener(listener);
-                            trx.acquireLock(location, LockMode.EXCLUSIVE,
-                                    LockDuration.COMMIT_DURATION);
-                            btree.delete(trx, key, location);
-                            okay = true;
-                        } finally {
-                            db.lockmgr.clearLockEventListeners();
-                            if (okay && commit) {
-                                // System.out.println("--> COMMITTING DELETE OF
-                                // KEY [" + k + "," + loc + "]");
-                                trx.commit();
-                            } else {
-                                // System.out.println("--> ABORTING DELETE OF
-                                // KEY [" + k + "," + loc + "]");
-                                trx.abort();
-                            }
-                        }
-                    } catch (Exception e) {
-                        e.printStackTrace();
-                        t1Failed = true;
-                    }
-                }
-            }, "T1");
-
-            Thread t2 = new Thread(new Runnable() {
-                public void run() {
-                    try {
-                        final BTreeImpl btree = db.btreeMgr.getBTreeImpl(1,
-                                TYPE_STRINGKEYFACTORY, TYPE_ROWLOCATIONFACTORY,
-                                testingUniqueIndex);
-                        IndexKeyFactory keyFactory = (IndexKeyFactory) db.objectFactory
-                                .getSingleton(TYPE_STRINGKEYFACTORY);
-                        LocationFactory locationFactory = (LocationFactory) db.objectFactory
-                                .getSingleton(TYPE_ROWLOCATIONFACTORY);
-                        IndexKey key = keyFactory.parseIndexKey(1, "a1");
-                        Location location = locationFactory.newLocation("10");
-                        IndexKey delkey = keyFactory.parseIndexKey(1, k);
-                        Transaction trx = db.trxmgr
-                                .begin(IsolationMode.SERIALIZABLE);
-                        boolean okay = false;
-                        IndexScan scan = btree.openScan(trx, key, location,
-                                false);
-                        try {
-                            // System.out.println("--> SCANNING TREE");
                             int i = 0;
                             while (scan.fetchNext()) {
-                                if (result != null) {
-                                    assertEquals(result[i].getKey(), scan
-                                            .getCurrentKey().toString());
-                                    assertEquals(result[i].getLocation(), scan
-                                            .getCurrentLocation().toString());
-                                    i++;
-                                }
-                                if (scan.getCurrentKey().equals(delkey)) {
-                                    lock.lock();
-                                    lockWaitStarted.await(15, TimeUnit.SECONDS);
-                                    lock.unlock();
-                                }
-                                scan.fetchCompleted(true);
-                                if (scan.isEof()) {
-                                    break;
-                                }
+                                checkScanRow(scan, result[i++]);
                             }
+                            checkScanEnd(scan, i, result);
                         } finally {
                             scan.close();
-                            if (okay && commit)
-                                trx.commit();
-                            else {
-                                trx.abort();
-                            }
                         }
-                    } catch (Exception e) {
-                        e.printStackTrace();
-                        t2Failed = true;
+                    } finally {
+                        trx.abort();
                     }
-                }
-            }, "T2");
-
-            t1Failed = false;
-            t2Failed = false;
-            t2.start();
-            Thread.sleep(1000);
-            t1.start();
-            t1.join();
-            t2.join();
-            assertTrue(!t1.isAlive());
-            assertTrue(!t2.isAlive());
+                });
+                awaitWait(waiting);
+                ready = true;
+            } finally {
+                if (ready && commit) deleter.commit();
+                else deleter.abort();
+            }
+            reader.get(10, TimeUnit.SECONDS);
         } finally {
+            db.lockmgr.clearLockEventListeners();
             db.shutdown();
         }
     }
 
-    /**
-     * Tests that when serialization mode is enabled, even if read unique for X
-     * fails, another transaction must wait for the reader to finish before it
-     * can insert X.
-     */
-    void doReadUniqueX() throws Exception {
-        final boolean testingUniqueIndex = true;
-        final Lock lock = new ReentrantLock();
-        final Condition lockWaitStarted = lock.newCondition();
-        final AtomicInteger status = new AtomicInteger(0);
-        final LockEventListener listener = new LockEventListener() {
-            public void beforeLockWait(Object owner, Object lockable,
-                    LockMode mode) {
-                // System.out.println("LOCK WAIT STARTED");
-                lock.lock();
-                lockWaitStarted.signal();
-                status.incrementAndGet();
-                lock.unlock();
-            }
-        };
-        final BTreeDB db = new BTreeDB(platform, false);
-        final Thread t1 = new Thread(new Runnable() {
-            public void run() {
+    void doScanAndDeleteThreads(ScanResult[] result) throws Exception {
+        BTreeDB db = new BTreeDB(platform, false);
+        try (var worker = Executors.newSingleThreadExecutor()) {
+            Location row = new RowLocation("63");
+            CountDownLatch waiting = watchWait(db, row, LockMode.EXCLUSIVE);
+            Transaction reader = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            Future<?> delete = null;
+            try {
+                IndexScan scan = db.btreeMgr.getIndex(reader, 1).openScan(reader, null, null, false);
                 try {
-                    final BTreeImpl btree = db.btreeMgr.getBTreeImpl(1,
-                            TYPE_STRINGKEYFACTORY, TYPE_ROWLOCATIONFACTORY,
-                            testingUniqueIndex);
-                    IndexKeyFactory keyFactory = (IndexKeyFactory) db.objectFactory
-                            .getSingleton(TYPE_STRINGKEYFACTORY);
-                    LocationFactory locationFactory = (LocationFactory) db.objectFactory
-                            .getSingleton(TYPE_ROWLOCATIONFACTORY);
-                    IndexKey key = keyFactory.parseIndexKey(1, "x");
-                    Location location = locationFactory.newLocation("2");
-                    Transaction trx = db.trxmgr
-                            .begin(IsolationMode.SERIALIZABLE);
-                    boolean okay = false;
-                    try {
-                        IndexScan scan = btree.openScan(trx, key, location,
-                                false);
-                        try {
-                            scan.fetchNext();
-                            lock.lock();
-                            lockWaitStarted.await(3, TimeUnit.SECONDS);
-                            lock.unlock();
-                            scan.fetchCompleted(true);
-                        } finally {
-                            scan.close();
-                        }
-                        okay = true;
-                    } finally {
-                        if (okay) {
-                            trx.commit();
-                        } else {
-                            trx.abort();
+                    int i = 0;
+                    while (scan.fetchNext()) {
+                        checkScanRow(scan, result[i++]);
+                        if (row.equals(scan.getCurrentLocation())) {
+                            delete = worker.submit(() -> {
+                                Transaction trx = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+                                try {
+                                    IndexContainer index = db.btreeMgr.getIndex(trx, 1);
+                                    trx.acquireLock(row, LockMode.EXCLUSIVE, LockDuration.COMMIT_DURATION);
+                                    index.delete(trx, new StringKey("f3"), row);
+                                } finally {
+                                    trx.abort();
+                                }
+                            });
+                            awaitWait(waiting);
                         }
                     }
-                } catch (Exception e) {
-                    setThreadFailed(Thread.currentThread(), e);
+                    checkScanEnd(scan, i, result);
+                } finally {
+                    scan.close();
                 }
+            } finally {
+                reader.abort();
             }
-        }, "T1");
-        final Thread t2 = new Thread(new Runnable() {
-            public void run() {
-                try {
-                    final BTreeImpl btree = db.btreeMgr.getBTreeImpl(1,
-                            TYPE_STRINGKEYFACTORY, TYPE_ROWLOCATIONFACTORY,
-                            testingUniqueIndex);
-                    IndexKeyFactory keyFactory = (IndexKeyFactory) db.objectFactory
-                            .getSingleton(TYPE_STRINGKEYFACTORY);
-                    LocationFactory locationFactory = (LocationFactory) db.objectFactory
-                            .getSingleton(TYPE_ROWLOCATIONFACTORY);
-                    IndexKey key = keyFactory.parseIndexKey(1, "x");
-                    Location location = locationFactory.newLocation("2");
-                    Transaction trx = db.trxmgr
-                            .begin(IsolationMode.SERIALIZABLE);
-                    boolean okay = false;
-                    try {
-                        try {
-                            db.lockmgr.addLockEventListener(listener);
-                            trx.acquireLock(location, LockMode.EXCLUSIVE,
-                                    LockDuration.COMMIT_DURATION);
-                            btree.insert(trx, key, location);
-                        } finally {
-                            db.lockmgr.clearLockEventListeners();
-                        }
-                        okay = true;
-                    } finally {
-                        if (okay) {
-                            trx.commit();
-                        } else {
-                            trx.abort();
-                        }
-                    }
-                } catch (Exception e) {
-                    setThreadFailed(Thread.currentThread(), e);
-                }
-            }
-        }, "T2");
-        try {
-            t1.start();
-            Thread.sleep(1000);
-            t2.start();
-            t1.join(10000);
-            t2.join(10000);
-            assertTrue(!t1.isAlive());
-            assertTrue(!t2.isAlive());
-            checkThreadFailures();
-            assertEquals(1, status.get());
+            assertNotNull(delete);
+            delete.get(10, TimeUnit.SECONDS);
         } finally {
+            db.lockmgr.clearLockEventListeners();
             db.shutdown();
         }
     }
 
-    /**
-     * Tests the situation where a transaction needs to wait for the next key
-     * lock during insert, and between the gap when it releases the latches and
-     * attempts an unconditional lock, another transaction inserts a key that
-     * changes the key range, and forces the first transaction, after it obtains
-     * the lock, to restart.
-     */
-    void doReadUniqueX2() throws Exception {
-        final boolean testingUniqueIndex = true;
-        final Lock lock = new ReentrantLock();
-        final Condition lockWaitStarted = lock.newCondition();
-        final AtomicInteger status = new AtomicInteger(0);
-        final LockEventListener listener = new LockEventListener() {
-            public void beforeLockWait(Object owner, Object lockable,
-                    LockMode mode) {
-                // System.out.println("LOCK WAIT STARTED");
-                lock.lock();
-                lockWaitStarted.signal();
-                status.incrementAndGet();
-                lock.unlock();
-            }
-        };
-        final BTreeDB db = new BTreeDB(platform, false);
-        final Thread t1 = new Thread(new Runnable() {
-            public void run() {
-                try {
-                    final BTreeImpl btree = db.btreeMgr.getBTreeImpl(1,
-                            TYPE_STRINGKEYFACTORY, TYPE_ROWLOCATIONFACTORY,
-                            testingUniqueIndex);
-                    IndexKeyFactory keyFactory = (IndexKeyFactory) db.objectFactory
-                            .getSingleton(TYPE_STRINGKEYFACTORY);
-                    LocationFactory locationFactory = (LocationFactory) db.objectFactory
-                            .getSingleton(TYPE_ROWLOCATIONFACTORY);
-                    IndexKey key = keyFactory.parseIndexKey(1, "x");
-                    Location location = locationFactory.newLocation("2");
-                    Transaction trx = db.trxmgr
-                            .begin(IsolationMode.SERIALIZABLE);
-                    boolean okay = false;
-                    try {
-                        IndexScan scan = btree.openScan(trx, key, location,
-                                false);
-                        try {
-                            scan.fetchNext();
-                            lock.lock();
-                            lockWaitStarted.await(3, TimeUnit.SECONDS);
-                            lock.unlock();
-                            scan.fetchCompleted(true);
-                        } finally {
-                            scan.close();
-                        }
-                        okay = true;
-                    } finally {
-                        if (okay) {
-                            trx.commit();
-                        } else {
-                            trx.abort();
-                        }
-                    }
-                } catch (Exception e) {
-                    setThreadFailed(Thread.currentThread(), e);
-                }
-            }
-        }, "T1");
-        final Thread t2 = new Thread(new Runnable() {
-            public void run() {
-                try {
-                    final BTreeImpl btree = db.btreeMgr.getBTreeImpl(1,
-                            TYPE_STRINGKEYFACTORY, TYPE_ROWLOCATIONFACTORY,
-                            testingUniqueIndex);
-                    IndexKeyFactory keyFactory = (IndexKeyFactory) db.objectFactory
-                            .getSingleton(TYPE_STRINGKEYFACTORY);
-                    LocationFactory locationFactory = (LocationFactory) db.objectFactory
-                            .getSingleton(TYPE_ROWLOCATIONFACTORY);
-                    IndexKey key = keyFactory.parseIndexKey(1, "x");
-                    Location location = locationFactory.newLocation("2");
-                    Transaction trx = db.trxmgr
-                            .begin(IsolationMode.SERIALIZABLE);
-                    boolean okay = false;
-                    try {
-                        try {
-                            trx.acquireLock(location, LockMode.EXCLUSIVE,
-                                    LockDuration.COMMIT_DURATION);
-                            btree.insert(trx, key, location);
-                        } finally {
-                        }
-                        okay = true;
-                    } finally {
-                        if (okay) {
-                            trx.commit();
-                        } else {
-                            trx.abort();
-                        }
-                    }
-                } catch (Exception e) {
-                    setThreadFailed(Thread.currentThread(), e);
-                }
-            }
-        }, "TestingInsertRestartDueToKeyRangeModification");
-        final Thread t3 = new Thread(new Runnable() {
-            public void run() {
-                try {
-                    final BTreeImpl btree = db.btreeMgr.getBTreeImpl(1,
-                            TYPE_STRINGKEYFACTORY, TYPE_ROWLOCATIONFACTORY,
-                            testingUniqueIndex);
-                    IndexKeyFactory keyFactory = (IndexKeyFactory) db.objectFactory
-                            .getSingleton(TYPE_STRINGKEYFACTORY);
-                    LocationFactory locationFactory = (LocationFactory) db.objectFactory
-                            .getSingleton(TYPE_ROWLOCATIONFACTORY);
-                    IndexKey key = keyFactory.parseIndexKey(1, "x1");
-                    Location location = locationFactory.newLocation("21");
-                    Transaction trx = db.trxmgr
-                            .begin(IsolationMode.SERIALIZABLE);
-                    boolean okay = false;
-                    try {
-                        try {
-                            db.lockmgr.addLockEventListener(listener);
-                            trx.acquireLock(location, LockMode.EXCLUSIVE,
-                                    LockDuration.COMMIT_DURATION);
-                            btree.insert(trx, key, location);
-                        } finally {
-                            db.lockmgr.clearLockEventListeners();
-                        }
-                        okay = true;
-                    } finally {
-                        if (okay) {
-                            trx.commit();
-                        } else {
-                            trx.abort();
-                        }
-                    }
-                } catch (Exception e) {
-                    setThreadFailed(Thread.currentThread(), e);
-                }
-            }
-        }, "T3");
+    private void insertInGap(BTreeDB db, String key, String loc, CountDownLatch retry)
+            throws InterruptedException {
+        Transaction trx = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+        boolean success = false;
         try {
-            t1.start();
-            Thread.sleep(1000);
-            t2.start();
-            Thread.sleep(1000);
-            t3.start();
-            t1.join(10000);
-            t2.join(10000);
-            t3.join(10000);
-            assertTrue(!t1.isAlive());
-            assertTrue(!t2.isAlive());
-            assertTrue(!t3.isAlive());
-            assertEquals(1, status.get());
-            checkThreadFailures();
+            Location row = new RowLocation(loc);
+            trx.acquireLock(row, LockMode.EXCLUSIVE, LockDuration.COMMIT_DURATION);
+            db.btreeMgr.getIndex(trx, 1).insert(trx, new StringKey(key), row);
+            if (retry != null) {
+                awaitWait(retry);
+            }
+            success = true;
         } finally {
+            if (success) trx.commit();
+            else trx.abort();
+        }
+    }
+
+    void doReadUniqueX(boolean changeGap) throws Exception {
+        BTreeDB db = new BTreeDB(platform, false);
+        try (var workers = Executors.newFixedThreadPool(2)) {
+            Location y = new RowLocation("3");
+            Transaction reader = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            Future<?> middle = null;
+            Future<?> insert;
+            try {
+                IndexContainer index = db.btreeMgr.getIndex(reader, 1);
+                IndexScan scan = index.openScan(reader, new StringKey("x"), null, false);
+                try {
+                    assertTrue(scan.fetchNext());
+                    assertEquals(y, scan.getCurrentLocation());
+                } finally {
+                    scan.close();
+                }
+                if (changeGap) {
+                    // Queue x1 first. Keep its row locked until x retries against it.
+                    CountDownLatch first = watchWait(db, y, LockMode.EXCLUSIVE);
+                    CountDownLatch retry = watchWait(db, new RowLocation("21"), LockMode.EXCLUSIVE);
+                    middle = workers.submit(() -> {
+                        insertInGap(db, "x1", "21", retry);
+                        return null;
+                    });
+                    awaitWait(first);
+                }
+                CountDownLatch waiting = watchWait(db, y, LockMode.EXCLUSIVE);
+                insert = workers.submit(() -> {
+                    insertInGap(db, "x", "2", null);
+                    return null;
+                });
+                awaitWait(waiting);
+            } finally {
+                reader.commit();
+            }
+            if (middle != null) middle.get(15, TimeUnit.SECONDS);
+            insert.get(15, TimeUnit.SECONDS);
+        } finally {
+            db.lockmgr.clearLockEventListeners();
             db.shutdown();
         }
     }
@@ -2633,7 +2177,7 @@ public class TestBTreeManager extends BaseTestCase {
     public void testDeleteInsert1() throws Exception {
         doInitContainer();
         doLoadXml(false, "org/simpledbm/rss/impl/im/btree/data6nul.xml");
-        doDeleteInsertThreads(false, true, "a1", "10",
+        doDeleteInsertThreads(true, "a1", "10",
                 "org/simpledbm/rss/impl/im/btree/testDeleteInsert1_1.xml",
                 "org/simpledbm/rss/impl/im/btree/testDeleteInsert1_2.xml");
     }
@@ -2641,7 +2185,7 @@ public class TestBTreeManager extends BaseTestCase {
     public void testDeleteInsert2() throws Exception {
         doInitContainer();
         doLoadXml(false, "org/simpledbm/rss/impl/im/btree/data6nul.xml");
-        doDeleteInsertThreads(false, false, "a1", "10",
+        doDeleteInsertThreads(false, "a1", "10",
                 "org/simpledbm/rss/impl/im/btree/testDeleteInsert1_1.xml", null);
     }
 
@@ -2766,7 +2310,7 @@ public class TestBTreeManager extends BaseTestCase {
                 new ScanResult("<INFINITY>", "999") };
         doScanAndDelete(false, false, "a1", "10");
         doScanTree(false, false, "a1", "10", scanResults);
-        doDeleteAndScanThreads(false, true, "f3", "63", scanResults2);
+        doDeleteAndScanThreads(true, scanResults2);
     }
 
     public void testScan3() throws Exception {
@@ -2791,7 +2335,7 @@ public class TestBTreeManager extends BaseTestCase {
                 new ScanResult("<INFINITY>", "999") };
         doInitContainer();
         doLoadXml(false, "org/simpledbm/rss/impl/im/btree/data6nul.xml");
-        doDeleteAndScanThreads(false, false, "f3", "63", scanResults);
+        doDeleteAndScanThreads(false, scanResults);
     }
 
     public void testScan4() throws Exception {
@@ -2816,7 +2360,7 @@ public class TestBTreeManager extends BaseTestCase {
                 new ScanResult("<INFINITY>", "999") };
         doInitContainer();
         doLoadXml(false, "org/simpledbm/rss/impl/im/btree/data6nul.xml");
-        doScanAndDeleteThreads(false, false, "f3", "63", scanResults);
+        doScanAndDeleteThreads(scanResults);
     }
 
     public void testCursorStateAfterRollback() throws Exception {
@@ -2950,7 +2494,7 @@ public class TestBTreeManager extends BaseTestCase {
     public void testPhantomRecords1() throws Exception {
         doInitContainer2();
         doLoadData("org/simpledbm/rss/impl/im/btree/data2.txt");
-        doReadUniqueX();
+        doReadUniqueX(false);
         ScanResult[] scanResults = new ScanResult[] { new ScanResult("w", "1"),
                 new ScanResult("x", "2"), new ScanResult("y", "3"),
                 new ScanResult("z", "4"), new ScanResult("<INFINITY>", "0") };
@@ -2960,7 +2504,7 @@ public class TestBTreeManager extends BaseTestCase {
     public void testPhantomRecords2() throws Exception {
         doInitContainer2();
         doLoadData("org/simpledbm/rss/impl/im/btree/data2.txt");
-        doReadUniqueX2();
+        doReadUniqueX(true);
         ScanResult[] scanResults = new ScanResult[] { new ScanResult("w", "1"),
                 new ScanResult("x", "2"), new ScanResult("x1", "21"),
                 new ScanResult("y", "3"), new ScanResult("z", "4"),

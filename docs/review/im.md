@@ -152,11 +152,71 @@ Java 25 Maven verification passed 9 common and 213 RSS tests. The same
 Windows symbolic-link limitation applied. After adding the allocation
 chain assertions, all 50 B-tree tests passed under JUnit with `-ea`.
 
-## Remaining passes
+## Third pass – scans, isolation and next-key locks
 
-1. Check scan positioning, isolation, next-key locks and retries against
-   the [reference manual](../referencemanual.tex). Replace timing assumptions
-   with explicit coordination where possible.
-2. Test redo, logical undo and restart at partial multi-page writes,
-   including failures between dirty-page updates. Cross-check the
-   [transaction](tx.md) and [WAL](wal.md) reviews.
+The [reference manual](../referencemanual.tex) describes next-key locking.
+The [developer guide](../developerguide.rst) now records how the forward
+scan handles the four supported locking modes. A first fetch searches
+inclusively. Subsequent fetches advance strictly past the last entry.
+An unchanged page LSN permits reuse of the saved slot. After a change
+the cursor checks page coverage or traverses from the root again.
+
+### Waiting for a unique row
+
+A reader waiting for `(a, 1)` could find `(a, 2)` after a concurrent
+replacement and return it with no lock on row 2. Entry equality on a
+unique index checks only the key. After waiting, the scan now checks
+both the entry and its location. A mismatch rolls back the attempt and
+retries. The regression checks both the new shared lock and release of
+the old one.
+
+An inserter waiting on an existing unique entry fixed the root before
+calling a traversal that fixes it again. This failed the cursor's
+single-owner assertion and could leak a pin with assertions disabled.
+The traversal now owns the root fix. The test requires a duplicate-key
+exception after the blocking writer commits.
+
+### Cursor lifetime
+
+Closing an unpositioned scan could release a lock the caller held on
+the starting location. Closing twice could consume another reference.
+The cursor now records whether a successful fetch has a position to
+finish. Advancing, closing or reaching the end completes it once.
+Previously the end lock could stay in update mode until close or even
+transaction end. Only serializable scans retain shared protection on
+the end marker. The deprecated completion callback remains a no-op.
+
+Rollback to a cursor-saving savepoint had no saved state for scans
+opened later and dereferenced a null value. Such scans now become
+exhausted. Tests cover rollback before opening, before fetching, on
+a returned row and at the end. Callers must still close the scan.
+
+### Coordinated concurrency tests
+
+Removed the production thread-name delay and the sleeps in the B-tree
+tests. Lock wait listeners match the expected location and mode.
+Workers propagate errors through futures. Timeouts bound the waits.
+The phantom test queues inserts of `x1` and `x` behind a serializable
+scan's lock on `y`. It keeps `x1` uncommitted until the inserter of
+`x` actually waits on its new successor. Scan fixtures check the full
+row count and the final sentinel, including after delete commit or abort.
+The delete/reinsert tests take the caller's exclusive row lock before
+modifying the index. The scan/delete tests separately check the wait on
+the deleted entry's successor.
+
+Java 25 Maven verification passed 9 common and 218 RSS tests, including
+55 B-tree tests. The Windows symbolic-link check again returned early.
+The seven coordinated concurrency tests and twelve `TestIndexItems`
+cases passed five consecutive runs with assertions enabled (95 executions).
+
+For C or Laser-D, keep the candidate key and location valid across
+unlatch and wait. The initial search location is borrowed. Track the
+scan's lock reference separately from its key and release page pins
+before blocking. A stale slot or a matching unique key alone cannot
+establish ownership of a row lock.
+
+## Remaining pass
+
+Test redo, logical undo and restart at partial multi-page writes,
+including failures between dirty-page updates. Cross-check the
+[transaction](tx.md) and [WAL](wal.md) reviews.

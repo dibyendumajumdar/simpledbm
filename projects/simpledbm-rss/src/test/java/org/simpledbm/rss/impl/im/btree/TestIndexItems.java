@@ -36,6 +36,9 @@ import static org.junit.Assert.assertThrows;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.util.HashSet;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import org.simpledbm.common.api.key.IndexKey;
 import org.simpledbm.common.api.locking.LockMode;
@@ -46,6 +49,7 @@ import org.simpledbm.rss.api.im.IndexContainer;
 import org.simpledbm.rss.api.im.IndexException;
 import org.simpledbm.rss.api.im.IndexManager;
 import org.simpledbm.rss.api.im.IndexScan;
+import org.simpledbm.rss.api.im.UniqueConstraintViolationException;
 import org.simpledbm.rss.api.loc.Location;
 import org.simpledbm.rss.api.locking.LockDuration;
 import org.simpledbm.rss.api.pm.PageId;
@@ -143,6 +147,163 @@ public class TestIndexItems extends BaseTestCase {
     private void close(BTreeDB db) {
         db.shutdown();
         db.storageFactory.drop();
+    }
+
+    public void testScanWaitForReplacedUniqueEntry() throws Exception {
+        checkUniqueWait(false);
+    }
+
+    public void testInsertWaitForExistingUniqueEntry() throws Exception {
+        checkUniqueWait(true);
+    }
+
+    private void checkUniqueWait(boolean insert) throws Exception {
+        BTreeDB db = createIndex();
+        try (var worker = Executors.newSingleThreadExecutor()) {
+            CountDownLatch waiting = new CountDownLatch(1);
+            db.lockmgr.addLockEventListener((owner, row, mode) -> {
+                if (first.equals(row) && mode == LockMode.SHARED) {
+                    waiting.countDown();
+                }
+            });
+            Transaction writer = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            writer.acquireLock(first, LockMode.EXCLUSIVE, LockDuration.COMMIT_DURATION);
+            var check = worker.submit(() -> {
+                Transaction reader = db.trxmgr.begin(IsolationMode.READ_COMMITTED);
+                try {
+                    IndexContainer index = db.btreeMgr.getIndex(reader, 1);
+                    if (insert) {
+                        reader.acquireLock(second, LockMode.EXCLUSIVE, LockDuration.COMMIT_DURATION);
+                        assertThrows(UniqueConstraintViolationException.class,
+                                () -> index.insert(reader, key, second));
+                    } else {
+                        IndexScan scan = index.openScan(reader, key, null, false);
+                        try {
+                            assertTrue(scan.fetchNext());
+                            assertEquals(second, scan.getCurrentLocation());
+                            assertEquals(LockMode.SHARED, reader.hasLock(second));
+                        } finally {
+                            scan.close();
+                        }
+                    }
+                    assertEquals(LockMode.NONE, reader.hasLock(first));
+                } finally {
+                    reader.abort();
+                }
+            });
+            try {
+                assertTrue(waiting.await(10, TimeUnit.SECONDS));
+                if (!insert) {
+                    IndexContainer index = db.btreeMgr.getIndex(writer, 1);
+                    writer.acquireLock(second, LockMode.EXCLUSIVE, LockDuration.COMMIT_DURATION);
+                    index.delete(writer, key, first);
+                    index.insert(writer, key, second);
+                }
+            } finally {
+                writer.commit();
+            }
+            check.get(10, TimeUnit.SECONDS);
+        } finally {
+            db.lockmgr.clearLockEventListeners();
+            close(db);
+        }
+    }
+
+    public void testScanOnlyReleasesItsOwnLock() throws Exception {
+        BTreeDB db = createIndex();
+        try {
+            for (IsolationMode mode : new IsolationMode[] {
+                    IsolationMode.READ_COMMITTED, IsolationMode.CURSOR_STABILITY }) {
+                Transaction trx = db.trxmgr.begin(mode);
+                try {
+                    IndexContainer index = db.btreeMgr.getIndex(trx, 1);
+                    trx.acquireLock(first, LockMode.SHARED, LockDuration.MANUAL_DURATION);
+                    index.openScan(trx, key, first, false).close();
+                    assertEquals(LockMode.SHARED, trx.hasLock(first));
+                    IndexScan scan = index.openScan(trx, key, first, false);
+                    try {
+                        assertTrue(scan.fetchNext());
+                    } finally {
+                        scan.close();
+                    }
+                    scan.close();
+                    assertEquals(LockMode.SHARED, trx.hasLock(first));
+                    trx.releaseLock(first);
+                    assertEquals(LockMode.NONE, trx.hasLock(first));
+                } finally {
+                    trx.abort();
+                }
+            }
+        } finally {
+            close(db);
+        }
+    }
+
+    public void testScanRollbackPositions() throws Exception {
+        BTreeDB db = createIndex();
+        try {
+            Transaction trx = db.trxmgr.begin(IsolationMode.READ_COMMITTED);
+            try {
+                IndexContainer index = db.btreeMgr.getIndex(trx, 1);
+                var beforeOpen = trx.createSavepoint(true);
+                IndexScan scan = index.openScan(trx, key, first, false);
+                try {
+                    var beforeFetch = trx.createSavepoint(true);
+                    assertTrue(scan.fetchNext());
+                    trx.rollback(beforeFetch);
+                    assertEquals(LockMode.NONE, trx.hasLock(first));
+                    assertTrue(scan.fetchNext());
+                    var onRow = trx.createSavepoint(true);
+                    assertFalse(scan.fetchNext());
+                    trx.rollback(onRow);
+                    assertEquals(first, scan.getCurrentLocation());
+                    assertEquals(LockMode.SHARED, trx.hasLock(first));
+                    assertFalse(scan.fetchNext());
+                    var atEnd = trx.createSavepoint(true);
+                    trx.rollback(atEnd);
+                    assertFalse(scan.fetchNext());
+                    trx.rollback(beforeOpen);
+                    assertTrue(scan.isEof());
+                    assertNull(scan.getCurrentLocation());
+                    assertFalse(scan.fetchNext());
+                } finally {
+                    scan.close();
+                }
+            } finally {
+                trx.abort();
+            }
+        } finally {
+            close(db);
+        }
+    }
+
+    public void testScanEndLock() throws Exception {
+        BTreeDB db = createIndex();
+        try {
+            for (IsolationMode mode : new IsolationMode[] { IsolationMode.READ_COMMITTED,
+                    IsolationMode.CURSOR_STABILITY, IsolationMode.REPEATABLE_READ,
+                    IsolationMode.SERIALIZABLE }) {
+                Transaction trx = db.trxmgr.begin(mode);
+                try {
+                    IndexScan scan = db.btreeMgr.getIndex(trx, 1).openScan(trx, key, first, true);
+                    try {
+                        assertTrue(scan.fetchNext());
+                        assertEquals(LockMode.UPDATE, trx.hasLock(first));
+                        assertFalse(scan.fetchNext());
+                        assertTrue(scan.isEof());
+                        assertEquals(mode == IsolationMode.SERIALIZABLE ? LockMode.SHARED : LockMode.NONE,
+                                trx.hasLock(scan.getCurrentLocation()));
+                        assertFalse(scan.fetchNext());
+                    } finally {
+                        scan.close();
+                    }
+                } finally {
+                    trx.abort();
+                }
+            }
+        } finally {
+            close(db);
+        }
     }
 
     public void testWrongLocationOnUniqueDelete() throws Exception {

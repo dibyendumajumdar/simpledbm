@@ -3433,9 +3433,32 @@ does not allow the operator to be specified. It automatically uses
 >= for the first fetch, and then > than current key for subsequent 
 fetches.  
 
-The code for next key locking code is simplified. We don't do all the
-checks that are in the published algorithm. This means that there is a
-greater chance that the tree will be rescanned. 
+The scan first tries to lock a candidate row without waiting. If it
+would block, it releases the page latch, waits for the row lock and
+searches again from the root. Both the key and the location must still
+match. A concurrent transaction can replace a unique entry with the
+same key at another location. In that case the scan rolls back the
+lock attempt and retries before returning a row.
+
+The cursor holds a shared lock for a read or an update lock for a
+fetch for update. Advancing or closing the scan finishes the current
+position. The deprecated ``fetchCompleted`` call has no effect.
+
+==================  =================================  =====================
+Isolation           After leaving a returned row       At end of scan
+==================  =================================  =====================
+Read committed      Release the scan's lock            Release end lock
+Cursor stability    Release the scan's lock            Release end lock
+Repeatable read     Retain shared protection           Release end lock
+Serializable        Retain shared protection           Retain shared lock
+==================  =================================  =====================
+
+These rules concern locks obtained by the scan. A row upgraded to
+exclusive stays protected. The end marker is never returned as a row.
+Its lock is handled before ``fetchNext()`` returns false, even if the
+caller keeps the cursor open. A rollback that restores cursor positions
+ends any scan opened after the savepoint. A scan saved before its first
+fetch starts again at its original lower bound.
 
 The published fetch algorithm does not cater for UPDATEABLE cursors. In
 general, the paper assumes that the B-Tree is standalone, and contains
