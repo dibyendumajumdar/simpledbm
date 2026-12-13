@@ -879,10 +879,6 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
     void redoDecreaseTreeHeightOperation(Page page,
             DecreaseTreeHeightOperation dthOperation) {
         if (page.getPageId().getPageNumber() == dthOperation.childPageSpaceMap) {
-            // This is not executed if the space map is updated
-            // as a separate action. But we leave this code here in case we 
-            // wish to update the space map as part of the same action.
-            // FIXME TEST case
             FreeSpaceMapPage smp = (FreeSpaceMapPage) page;
             // deallocate
             smp.setSpaceBits(dthOperation.childPageNumber, PAGE_SPACE_UNUSED);
@@ -1551,18 +1547,37 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
         }
 
         /**
+         * Both tree pages are already latched exclusively. Fix the map last,
+         * before logging, so a checkpoint sees all three pins and a later
+         * update cannot advance the map LSN past a missing release.
+         */
+        private void logPageRetirement(Transaction trx, MultiPageRedo operation,
+                BufferAccessBlock survivor, BufferAccessBlock retired, int mapNumber) {
+            BufferAccessBlock map = btreeMgr.bufmgr.fixExclusive(
+                    new PageId(containerId, mapNumber), false, -1, 0);
+            try {
+                // Validate the map type and coverage before logging the change.
+                FreeSpaceMapPage space = (FreeSpaceMapPage) map.getPage();
+                space.getSpaceBits(retired.getPage().getPageId().getPageNumber());
+                Lsn lsn = trx.logInsert(survivor.getPage(), operation);
+                btreeMgr.redo(survivor.getPage(), operation);
+                survivor.setDirty(lsn);
+                btreeMgr.redo(retired.getPage(), operation);
+                retired.setDirty(lsn);
+                btreeMgr.redo(space, operation);
+                map.setDirty(lsn);
+            } finally {
+                map.unfix();
+            }
+        }
+
+        /**
          * Merges right sibling into left sibling. Right sibling must be an
          * indirect child. Both pages must be latched in UPDATE mode prior to
          * this call. After the merge, left sibling will remain latched as
          * bcursor.q.
-         * <p>
-         * This algorithm differs from published algorithm in its management of
-         * space map update. In the interests of high concurrency, the space map
-         * page update is handled as a separate redo only action.
          */
         public final void doMerge(Transaction trx, BTreeContext bcursor) {
-
-            final BTreeImpl btree = this;
 
             assert bcursor.getR() != null;
             assert bcursor.getR().isLatchedForUpdate();
@@ -1587,11 +1602,6 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
             assert leftSiblingNode.header.rightSibling == rnode.page
                     .getPageId().getPageNumber();
 
-            //			SlottedPage rpage = (SlottedPage) bcursor.getR().getPage();
-            //			PageId spaceMapPageId = new PageId(btree.containerId, rpage.getSpaceMapPageNumber()); 
-
-            //			BufferAccessBlock smpBab = btree.btreeMgr.bufmgr.fixExclusive(spaceMapPageId, false, "", 0);
-
             MergeOperation mergeOperation = new MergeOperation(
                     BTreeIndexManagerImpl.MODULE_ID,
                     BTreeIndexManagerImpl.TYPE_MERGE_OPERATION,
@@ -1606,18 +1616,9 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
                     .getSpaceMapPageNumber();
 
             try {
-                Lsn lsn = trx.logInsert(leftSiblingNode.page, mergeOperation);
-                btree.btreeMgr.redo(leftSiblingNode.page, mergeOperation);
-                bcursor.getQ().setDirty(lsn);
-
-                btree.btreeMgr.redo(rnode.page, mergeOperation);
-                bcursor.getR().setDirty(lsn);
-
-                //				btree.btreeMgr.redo(smpBab.getPage(), mergeOperation);
-                //				smpBab.setDirty(lsn);
+                logPageRetirement(trx, mergeOperation, bcursor.getQ(), bcursor.getR(),
+                        mergeOperation.rightSiblingSpaceMapPage);
             } finally {
-                //				smpBab.unfix();
-
                 bcursor.unfixR();
 
                 tracer.event(33, bcursor.getQ().getPage().getPageId()
@@ -1626,24 +1627,6 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
                 bcursor.getQ().downgradeExclusiveLatch();
             }
             assert bcursor.getQ().isLatchedForUpdate();
-
-            /*
-             * We log the space map operation as a separate discrete action.
-             * If this log record does not survive a system crash, then the page
-             * will end up appearing allocated. However the actual page will be
-             * marked as deallocated, and hence can be reclaimed later on.
-             * Note that this is different from the published algorithm but
-             * is meant to provide greater concurrency.
-             */
-            btree.spaceCursor.fixSpaceMapPageExclusively(
-                    mergeOperation.rightSiblingSpaceMapPage,
-                    mergeOperation.rightSibling);
-            try {
-                btree.spaceCursor.updateAndLogRedoOnly(trx,
-                        mergeOperation.rightSibling, 0);
-            } finally {
-                btree.spaceCursor.unfixCurrentSpaceMapPage();
-            }
         }
 
         /**
@@ -2180,23 +2163,12 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
          * does not have a right sibling. The root page and its child must be
          * latched in UPDATE mode prior to calling this method. At the end of
          * this operation, the root will remain latched in UPDATE mode.
-         * <p>
-         * Important note: To increase concurrency, we update the space map page
-         * after the SMO as a separate redo only action. This improves
-         * concurrency because we do not hold the space map page exclusively
-         * during the SMO. However, it has the disadvantage that if the SMO
-         * survives a system crash, and the log for the space map page updates
-         * does not survive, then the page will remain allocated on the space
-         * map, even though it is no longer in use. It is posible to identify
-         * deallocated pages by checking the page flags for the bit BTreeNode.
-         * 
+         *
          * @param bcursor bcursor.p must point to root page, and bcursor.q to
          *            only child
          */
         public final void doDecreaseTreeHeight(Transaction trx,
                 BTreeContext bcursor) {
-
-            final BTreeImpl btree = this;
 
             assert bcursor.getP() != null;
             assert bcursor.getP().isLatchedForUpdate();
@@ -2236,15 +2208,9 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
                     .getPageNumber();
 
             try {
-                Lsn lsn = trx.logInsert(rootNode.page, dthOperation);
-
-                btree.btreeMgr.redo(rootNode.page, dthOperation);
-                bcursor.getP().setDirty(lsn);
-
-                btree.btreeMgr.redo(bcursor.getQ().getPage(), dthOperation);
-                bcursor.getQ().setDirty(lsn);
+                logPageRetirement(trx, dthOperation, bcursor.getP(), bcursor.getQ(),
+                        dthOperation.childPageSpaceMap);
             } finally {
-                // TODO Is this robust enough?
                 bcursor.unfixQ();
                 tracer.event(48, bcursor.getP().getPage().getPageId()
                         .getContainerId(), bcursor.getP().getPage().getPageId()
@@ -2256,22 +2222,6 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
             assert bcursor.getP().isLatchedForUpdate();
 
             assert bcursor.getQ() == null;
-
-            /*
-             * We log the space map operation as a separate discrete action.
-             * If this log record does not survive a system crash, then the page
-             * will end up appearing allocated. However the actual page will be
-             * marked as deallocated, and hence can be reclaimed later on.
-             */
-            btree.spaceCursor.fixSpaceMapPageExclusively(
-                    dthOperation.childPageSpaceMap,
-                    dthOperation.childPageNumber);
-            try {
-                btree.spaceCursor.updateAndLogRedoOnly(trx,
-                        dthOperation.childPageNumber, 0);
-            } finally {
-                btree.spaceCursor.unfixCurrentSpaceMapPage();
-            }
         }
 
         /**
@@ -6628,11 +6578,6 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
             bb.putInt(childPageSpaceMap);
         }
 
-        /**
-         * As for merge, include the map in restart redo in case the separate
-         * space-map update was never logged. Normal execution still releases
-         * the child latch before fixing the map.
-         */
         public final PageId[] getPageIds() {
             return new PageId[] { getPageId(),
                     new PageId(getPageId().getContainerId(), childPageNumber),

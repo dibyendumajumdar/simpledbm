@@ -3282,19 +3282,18 @@ Merge Operation
 The Merge Operation is the opposite of the Split operation. It joins
 two existing nodes to create a single node.
 
-The implementation differs from published algorithm in its management of 
-space map update. In the interests of high concurrency, the space map 
-page update is handled as a separate redo only action which is logged
-after the merge operation. 
+The merge uses one redo-only record for the surviving left page, the
+retired right page and the right page's space map. With both siblings
+latched exclusively, the tree fixes the map exclusively before logging.
+It updates the left page, marks the right page deallocated and clears
+its allocation bit. All three pages receive the same log sequence
+number (LSN). The tree releases the map before releasing the right page.
 
-The merge record also names the space map as a redo target. If a crash
-prevents the separate update from reaching the log, restart can clear
-the bit when it replays the merge on an older map page. A later update
-to another bit on the same map can advance its page LSN past the merge.
-In that case restart can skip the merge on the map and leave the retired
-page allocated. There is no background reclamation pass.
-
-The Merge Operation is logged as a Multi-Page Redo only record.
+This holds the map latch longer than a separate allocation-bit update
+would. It ensures that a checkpoint can see all three pages during the
+merge and that another allocation cannot advance the map LSN past a
+release which has yet to be applied. Restart checks each page's LSN
+independently, so a later reuse of the page remains protected.
 
 Link Operation
 --------------
@@ -3414,9 +3413,8 @@ This differs from the published algorithm.
 
 When the root has a single child with no right sibling, the tree copies
 the child into the root and marks the child deallocated. The redo-only
-record names the root, child and child's space map. Normal execution
-releases the child latch before logging the separate map update.
-The same recovery limitations described under Merge Operation apply.
+record covers the root, child and child's space map. The tree follows
+the same latch order and space release rules as a merge.
 
 Index Scans
 -----------
