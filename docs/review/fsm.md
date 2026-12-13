@@ -96,8 +96,9 @@ mvn -B -o -f build/pom.xml -pl :simpledbm-rss -am test
   by the earlier double-format path. The fixes preserve record layouts
   and cannot repair incorrect before images in existing WAL records.
 - During the tuple review, force a repeated candidate with uncommitted
-  deletes. During the index review, interrupt allocation and release
-  at each data and map logging boundary.
+  deletes. The [index restart tests](im.md#restart-coverage) cover
+  interrupted reservations, releases and subsequent reuse. Merge and
+  root contraction now include map release in the structural operation.
 - The container lock must exclude concurrent use during drop. ID reuse
   here is sequential. Still test an outstanding buffer load against
   invalidation as described in [the buffer review](bm.md).

@@ -1112,7 +1112,7 @@ public class TestBTreeManager extends BaseTestCase {
         PageId mapId = new PageId(1, 1);
         assertEquals(Arrays.asList(survivor.getPageId(), new PageId(1, retired), mapId),
                 Arrays.asList(op.getPageIds()));
-        // Simulate a crash before the separate space-map update.
+        // Replay against an older space-map image.
         FreeSpaceMapPage map = (FreeSpaceMapPage) db.pageFactory.retrieve(mapId);
         map.latchExclusive();
         try {
@@ -2128,7 +2128,22 @@ public class TestBTreeManager extends BaseTestCase {
         doInitContainer();
         doLoadXml(false, "org/simpledbm/rss/impl/im/btree/data6nul.xml");
         doSingleInsert(false, true, "c19", "1");
-        doValidateTree("org/simpledbm/rss/impl/im/btree/testInsertUnderflowFig14.xml");
+        BTreeDB db = new BTreeDB(platform, false);
+        try {
+            doValidateTree(db, "org/simpledbm/rss/impl/im/btree/testInsertUnderflowFig14.xml");
+            // The parent split allocated 14. Merging 6 into 5 no longer
+            // rewinds the allocation cursor, so the leaf split takes 15.
+            BufferAccessBlock pin = db.bufmgr.fixShared(new PageId(1, 1), 0);
+            try {
+                FreeSpaceMapPage map = (FreeSpaceMapPage) pin.getPage();
+                assertEquals(0, map.getSpaceBits(6));
+                assertEquals(1, map.getSpaceBits(15));
+            } finally {
+                pin.unfix();
+            }
+        } finally {
+            db.shutdown();
+        }
     }
 
     public void testInsertUnderflowFig5() throws Exception {
@@ -3456,6 +3471,10 @@ public class TestBTreeManager extends BaseTestCase {
         }
 
         BTreeDB(Platform platform, boolean create, String basePath) throws Exception {
+            this(platform, create, basePath, false);
+        }
+
+        BTreeDB(Platform platform, boolean create, String basePath, boolean manualWrites) throws Exception {
 
             Properties properties = new Properties();
             properties.setProperty("log.ctl.1", "ctl.a");
@@ -3536,7 +3555,11 @@ public class TestBTreeManager extends BaseTestCase {
 
             lockmgr.start();
             logmgr.start();
-            bufmgr.start();
+            if (manualWrites) {
+                trxmgr.setCheckpointInterval(Integer.MAX_VALUE);
+            } else {
+                bufmgr.start();
+            }
 
             if (create) {
                 StorageContainer sc = storageFactory.create("dual");

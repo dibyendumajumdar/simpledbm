@@ -59,7 +59,8 @@ mvn -B -o -f build/pom.xml -pl :simpledbm-rss -am test
 - [TX-001](tx.md#tx-001-checkpoint-before-setdirty) reproduced and fixed
   a missed update between log insertion and `setDirty`. Checkpoints now
   include pinned pages with a sampled LSN. Restart tests cover both sides
-  of `setDirty`. Multi-page B-tree tests and [WAL-005 and WAL-006](wal.md#risks-to-reproduce)
+  of `setDirty`. The [index restart tests](im.md#restart-coverage) cover
+  partial split and merge writes. [WAL-005 and WAL-006](wal.md#risks-to-reproduce)
   remain open.
 - During `fsm`, verify that drop excludes new loads and waits for previous
   users. Invalidation scans the LRU. A pending load exists only in the hash

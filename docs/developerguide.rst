@@ -3416,6 +3416,20 @@ the child into the root and marks the child deallocated. The redo-only
 record covers the root, child and child's space map. The tree follows
 the same latch order and space release rules as a merge.
 
+Logical Undo
+------------
+
+An insert or delete can be undone after the entry has moved. Undo
+first checks the original page. For an insert, removing the entry
+must leave at least two data entries on a non-root leaf. The extra
+high key does not count. A root leaf without a sibling may become
+empty. If the original page is unsuitable, update traversal locates
+the entry and repairs impending underflow before removal.
+
+Undo of a delete may have to split a full leaf to restore the entry.
+Both undo paths log the actual destination page and slot in a
+compensation record so that restart can repeat the change.
+
 Index Scans
 -----------
 The published algorithm only considers the SERIALIZATION lock isolation 

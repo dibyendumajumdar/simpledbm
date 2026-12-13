@@ -1020,7 +1020,10 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
                 doSearch = true;
             } else {
                 sr = node.search(insertOp.getItem());
-                if (sr.exactMatch && node.header.keyCount > node.minimumKeys()) {
+                // The extra high key cannot count towards the leaf minimum.
+                // A split root with a right sibling also needs traversal.
+                if (sr.exactMatch && (node.isRoot() ? node.header.rightSibling == -1
+                        : node.getKeyCount() > node.minimumKeys())) {
                     tracer.event(18, p.getPageId().getContainerId(), p
                             .getPageId().getPageNumber());
                     /*
@@ -1066,7 +1069,7 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
             }
             assert sr != null;
             assert sr.exactMatch;
-            assert node.header.keyCount > node.minimumKeys();
+            assert node.isRoot() || node.getKeyCount() > node.minimumKeys();
 
             /*
              * Now we can remove the key the was inserted. First generate 
@@ -1081,7 +1084,7 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
             redo(bcursor.getP().getPage(), undoInsertOp);
             bcursor.getP().setDirty(lsn);
         } finally {
-            bcursor.unfixP();
+            bcursor.unfixAll();
         }
 
     }
@@ -1233,7 +1236,7 @@ public final class BTreeIndexManagerImpl extends BaseTransactionalModule
             redo(bcursor.getP().getPage(), undoDeleteOp);
             bcursor.getP().setDirty(lsn);
         } finally {
-            bcursor.unfixP();
+            bcursor.unfixAll();
         }
     }
 

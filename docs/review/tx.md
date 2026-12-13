@@ -101,9 +101,8 @@ mvn -B -o -f build/pom.xml -pl :simpledbm-rss -am test
   durability and checkpoint publication tests.
 - [FSM-005 and FSM-006](fsm.md#container-recovery) cover interrupted
   physical deletion, completed drops, ID reuse and bootstrap page redo.
-- A B-tree split fixes the new sibling before logging and marks both
-  siblings with the split LSN. Exercise a checkpoint between the two
-  calls to `setDirty` during the index review.
+- The [index restart tests](im.md#restart-coverage) now take a checkpoint
+  between the two split dirty marks and restart with either sibling on disk.
 - Keep public signatures and persistent formats unchanged. For C or
   Laser-D, retain action data independently of the reader's record buffer
   until completion or cancellation. Keep lock keys alive while referenced
