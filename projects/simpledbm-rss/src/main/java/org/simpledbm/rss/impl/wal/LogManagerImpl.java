@@ -1174,14 +1174,15 @@ public final class LogManagerImpl implements LogManager {
      */
     private void updateLogAnchor(StorageContainer container, ByteBuffer bb) {
         long checksum = ChecksumCalculator.compute(bb.array(), 0, bb.limit());
-        ByteBuffer bh = ByteBuffer.allocate(TypeSize.INTEGER + TypeSize.LONG);
-        bh.putInt(bb.limit());
-        bh.putLong(checksum);
-        bh.flip();
-        long position = 0;
-        container.write(position, bh.array(), 0, bh.limit());
-        position += bh.limit();
-        container.write(position, bb.array(), 0, bb.limit());
+        // A synchronous store can persist each write independently. Submit
+        // the checksum and the bytes it covers together, including when
+        // the archive worker updates a control copy in the background.
+        ByteBuffer image = ByteBuffer.allocate(TypeSize.INTEGER + TypeSize.LONG + bb.limit());
+        image.putInt(bb.limit());
+        image.putLong(checksum);
+        image.put(bb.array(), 0, bb.limit());
+        container.write(0, image.array(), 0, image.position());
+        container.flush();
     }
 
     /**
@@ -1443,13 +1444,8 @@ public final class LogManagerImpl implements LogManager {
      */
     private void logSwitch() {
         short next_log_file;
-        int i;
 
-        // First flush current log file contents.
-        for (i = 0; i < anchor.n_LogGroups; i++) {
-            files[i][anchor.currentLogFile].flush();
-        }
-
+        // doLogWrite has already forced the outgoing file in every group.
         ArchiveRequest arec = new ArchiveRequest();
         anchorLock.lock();
         try {
@@ -1554,7 +1550,14 @@ public final class LogManagerImpl implements LogManager {
     private void doLogWrite(LogWriteRequest req) {
 
         if (req.logIndex != anchor.currentLogIndex) {
-            logSwitch();
+            try {
+                logSwitch();
+            } catch (RuntimeException e) {
+                // The in-memory mapping may already have changed. A retry
+                // must not bypass a failed control update or header reset.
+                errored = true;
+                throw e;
+            }
         }
 
         assert anchor.currentLogIndex == req.logIndex;
@@ -1563,6 +1566,23 @@ public final class LogManagerImpl implements LogManager {
         for (int g = 0; g < anchor.n_LogGroups; g++) {
             files[g][f].write(req.offset, req.buffer.buffer, req.startPosition,
                     req.length);
+        }
+        for (int g = 0; g < anchor.n_LogGroups; g++) {
+            files[g][f].flush();
+        }
+
+        // A buffer may span several files. Record progress before switching
+        // so a failed successor force cannot replay an archived file on retry.
+        anchorLock.lock();
+        try {
+            // The physical cursor also covers an end marker. Only a
+            // caller's record can advance the published durable LSN.
+            anchor.durableCurrentLsn = new Lsn(req.logIndex, (int) (req.offset + req.length));
+            if (req.lastDataLsn != null) {
+                anchor.durableLsn = req.lastDataLsn;
+            }
+        } finally {
+            anchorLock.unlock();
         }
     }
 
@@ -1574,6 +1594,8 @@ public final class LogManagerImpl implements LogManager {
     private void handleFlushRequest(FlushRequest req) {
         flushLock.lock();
         try {
+            // A preceding flush may have failed while we waited.
+            assertIsOpen();
             handleFlushRequest_(req);
         } finally {
             flushLock.unlock();
@@ -1615,7 +1637,6 @@ public final class LogManagerImpl implements LogManager {
             int flushCount = 0;
             boolean deleteBuffer = false;
             LogBuffer buf = null;
-            Lsn durableLsn = null;
             LogWriteRequest currentRequest = null;
 
             bufferLock.lock();
@@ -1632,7 +1653,7 @@ public final class LogManagerImpl implements LogManager {
                     // Did we flush all available records?
                     boolean flushedAllRecs = true;
                     for (LogRecordBuffer rec : buf.records.values()) {
-                        if (rec.getLsn().compareTo(anchor.durableLsn) <= 0) {
+                        if (rec.getLsn().compareTo(anchor.durableCurrentLsn) < 0) {
                             // Log record is already on disk
                             // System.err.println("SKIPPING ALREADY FLUSHED LSN=" + rec.getLsn());
                             continue;
@@ -1656,13 +1677,10 @@ public final class LogManagerImpl implements LogManager {
                         } else {
                             // Same log file
                             currentRequest.length += rec.getLength();
-                            if (rec.getDataLength() == 0) {
-                                // This is an EOF record, so this log is now
-                                // full
-                                currentRequest.logfull = true;
-                            }
                         }
-                        durableLsn = rec.getLsn();
+                        if (rec.getDataLength() != 0) {
+                            currentRequest.lastDataLsn = rec.getLsn();
+                        }
                         flushCount++;
                     }
                     if (flushedAllRecs) {
@@ -1682,37 +1700,16 @@ public final class LogManagerImpl implements LogManager {
                 bufferLock.unlock();
             }
 
-            if (flushCount > 0 || deleteBuffer) {
-
-                if (flushCount > 0) {
-                    totalFlushCount += flushCount;
-
-                    // Perform the flush actions
-                    for (LogWriteRequest ioreq : iorequests) {
-                        doLogWrite(ioreq);
-                    }
-                }
-
+            totalFlushCount += flushCount;
+            for (LogWriteRequest ioreq : iorequests) {
+                doLogWrite(ioreq);
+            }
+            if (deleteBuffer) {
                 bufferLock.lock();
                 try {
-                    if (durableLsn != null) {
-                        anchorLock.lock();
-                        try {
-                            anchor.durableCurrentLsn = durableLsn;
-                            anchor.durableLsn = durableLsn;
-                        } finally {
-                            anchorLock.unlock();
-                        }
-                    }
-                    if (deleteBuffer) {
-                        // assert buf.records.getLast().getLsn().compareTo(anchor.durableLsn) <= 0;
-                        assert buf.records.lastKey().compareTo(
-                                anchor.durableLsn) <= 0;
-                        logBuffers.remove(buf);
-                        // Inform inserters that they can proceed to acquire new
-                        // buffer
-                        buffersAvailable.signalAll();
-                    }
+                    assert buf.records.lastKey().compareTo(anchor.durableCurrentLsn) < 0;
+                    logBuffers.remove(buf);
+                    buffersAvailable.signalAll();
                 } finally {
                     bufferLock.unlock();
                 }
@@ -1765,10 +1762,6 @@ public final class LogManagerImpl implements LogManager {
         currentRequest.startPosition = rec.getPosition();
         currentRequest.logIndex = rec.getLsn().getIndex();
         currentRequest.offset = rec.getLsn().getOffset();
-        if (rec.getDataLength() == 0) {
-            // This is an EOF record, so this log is now full
-            currentRequest.logfull = true;
-        }
         return currentRequest;
     }
 
@@ -2373,11 +2366,8 @@ public final class LogManagerImpl implements LogManager {
          */
         LogBuffer buffer;
 
-        /**
-         * Indicates whether this write would cause the log file to become full.
-         * This info can be used to trigger a log archive request.
-         */
-        boolean logfull;
+        /** Last user record, or null for a write containing only an end marker. */
+        Lsn lastDataLsn;
     }
 
     /**

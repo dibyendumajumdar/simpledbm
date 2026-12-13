@@ -39,6 +39,7 @@ import java.util.concurrent.TimeUnit;
 
 import org.simpledbm.junit.BaseTestCase;
 import org.simpledbm.rss.api.st.StorageContainer;
+import org.simpledbm.rss.api.wal.LogException;
 import org.simpledbm.rss.api.wal.LogManager;
 import org.simpledbm.rss.api.wal.Lsn;
 import org.simpledbm.rss.impl.wal.CrashStorage.Mode;
@@ -85,11 +86,7 @@ public class TestWalCrash extends BaseTestCase {
 
     public void testAcknowledgedRecordSurvivesCrash() {
         checkAcknowledgedRecord(Mode.SYNCHRONOUS);
-        // WAL-003 reproducer. Make this unconditional once buffered
-        // storage is forced before the durable position is published.
-        if (Boolean.getBoolean("wal.test.crashProbes")) {
-            checkAcknowledgedRecord(Mode.BUFFERED);
-        }
+        checkAcknowledgedRecord(Mode.BUFFERED);
     }
 
     private void checkAcknowledgedRecord(Mode mode) {
@@ -110,6 +107,137 @@ public class TestWalCrash extends BaseTestCase {
         try {
             assertEquals(mode.toString(), position, recovered.getDurableLsn());
             assertArrayEquals(payload, recovered.read(position).getData());
+        } finally {
+            recovered.shutdown();
+        }
+    }
+
+    public void testBufferedCreationAndCheckpoint() {
+        CrashStorage initial = new CrashStorage(Mode.BUFFERED);
+        new LogFactoryImpl(platform, initial, properties).createLog();
+        CrashStorage storage = initial.crashImage(Mode.BUFFERED);
+        LogManager log = open(storage);
+        Lsn begin;
+        Lsn end;
+        CrashStorage image;
+        try {
+            begin = log.insert(new byte[] {1}, 1);
+            end = log.insert(new byte[] {2}, 1);
+            log.flush(end);
+            log.setCheckpointLsn(begin, begin);
+            // The records are already durable. Both control copies still
+            // need forcing and a failed control update must remain pending.
+            failForce(storage, log, end, "ctl.1");
+            int beforeRetry = storage.history().size();
+            log.flush(end);
+            // No crash point between writing the checksum and its body.
+            // Both copies must be retried, including the failed second one.
+            var history = storage.history();
+            assertEquals(beforeRetry + 4, history.size());
+            for (int i = 0; i < 2; i++) {
+                var write = history.get(beforeRetry + 2 * i);
+                var force = history.get(beforeRetry + 2 * i + 1);
+                assertEquals("ctl." + i, write.name());
+                assertEquals(Operation.WRITE, write.operation());
+                assertEquals(0L, write.offset());
+                assertEquals(write.name(), force.name());
+                assertEquals(Operation.FORCE, force.operation());
+            }
+            image = storage.crashImage(Mode.BUFFERED);
+        } finally {
+            log.shutdown();
+        }
+        LogManager recovered = open(image);
+        try {
+            assertEquals(begin, recovered.getCheckpointLsn());
+            assertEquals(end, recovered.getDurableLsn());
+        } finally {
+            recovered.shutdown();
+        }
+    }
+
+    private static void failForce(CrashStorage storage, LogManager log, Lsn target, String file) {
+        RuntimeException failure = new IllegalStateException("Injected force failure on " + file);
+        long caller = Thread.currentThread().threadId();
+        storage.before = event -> {
+            if (event.thread() == caller && event.operation() == Operation.FORCE
+                    && file.equals(event.name())) {
+                throw failure;
+            }
+        };
+        try {
+            log.flush(target);
+            fail("Flush succeeded without forcing " + file);
+        } catch (RuntimeException e) {
+            assertSame(failure, e);
+        } finally {
+            storage.before = event -> {};
+        }
+    }
+
+    public void testFailedSwitchControlForceStopsFurtherFlushes() {
+        CrashStorage storage = formattedLog(Mode.BUFFERED);
+        LogManager log = open(storage);
+        try {
+            Lsn first = append(log, 1);
+            Lsn second = append(log, 2);
+            failForce(storage, log, second, "ctl.0");
+            try {
+                log.flush(second);
+                fail("Retried a switch with an incomplete mapping");
+            } catch (LogException expected) {
+                assertEquals(first, log.getDurableLsn());
+            }
+        } finally {
+            log.shutdown();
+        }
+    }
+
+    public void testFailureInSecondGroupPreservesDurablePrefix() {
+        properties.setProperty("log.groups.1.path", "one");
+        properties.setProperty("log.groups.2.path", "two");
+        CrashStorage storage = formattedLog(Mode.BUFFERED);
+        LogManager log = open(storage);
+        try {
+            Lsn first = log.insert(new byte[] {1}, 1);
+            log.flush(first);
+            Lsn second = log.insert(new byte[] {2}, 1);
+            failForce(storage, log, second, "two/b.0");
+            assertEquals(first, log.getDurableLsn());
+            assertArrayEquals(new byte[] {2}, log.read(second).getData());
+            log.flush(second);
+            assertEquals(second, log.getDurableLsn());
+        } finally {
+            log.shutdown();
+        }
+    }
+
+    public void testRetryAfterSuccessorForceFailsInSameBuffer() {
+        CrashStorage storage = formattedLog(Mode.BUFFERED);
+        LogManager log = open(storage);
+        CrashStorage image;
+        Lsn first;
+        Lsn second;
+        byte[] bytes = new byte[980];
+        try {
+            // Two 1,008-byte records and a 28-byte marker fit in a
+            // 2,048-byte buffer but not a file with a 17-byte header.
+            first = log.insert(bytes, bytes.length);
+            bytes[0] = 1;
+            second = log.insert(bytes, bytes.length);
+            assertEquals(2, second.getIndex());
+            failForce(storage, log, second, "./a.1");
+            assertEquals(first, log.getDurableLsn());
+            log.flush(second);
+            image = storage.crashImage(Mode.BUFFERED);
+        } finally {
+            log.shutdown();
+        }
+        LogManager recovered = open(image);
+        try {
+            assertEquals(second, recovered.getDurableLsn());
+            assertArrayEquals(new byte[980], recovered.read(first).getData());
+            assertArrayEquals(bytes, recovered.read(second).getData());
         } finally {
             recovered.shutdown();
         }
@@ -136,20 +264,7 @@ public class TestWalCrash extends BaseTestCase {
         try {
             append(log, 1);
             Lsn second = append(log, 2);
-            RuntimeException failure = new IllegalStateException("Injected force failure");
-            storage.before = event -> {
-                if (event.operation() == Operation.FORCE) {
-                    throw failure;
-                }
-            };
-            try {
-                log.flush(second);
-                fail("Acknowledged the successor despite a failed force");
-            } catch (RuntimeException e) {
-                assertSame(failure, e);
-            } finally {
-                storage.before = event -> {};
-            }
+            failForce(storage, log, second, "./a.0");
             assertTrue(log.getDurableLsn().compareTo(second) < 0);
             log.flush(second);
             assertEquals(second, log.getDurableLsn());
@@ -198,7 +313,7 @@ public class TestWalCrash extends BaseTestCase {
                 });
                 last = inserts.get(5, TimeUnit.SECONDS);
                 assertEquals(last, log.getMaxLsn());
-                assertTrue(log.getDurableLsn().compareTo(second) < 0);
+                assertEquals(new Lsn(1, 17), log.getDurableLsn());
                 assertFalse(flush.isDone());
                 duringSwitch = storage.crashImage(Mode.SYNCHRONOUS);
             } finally {

@@ -72,13 +72,14 @@ also makes flush progress depend on the archive worker when the pool fills.
 ## Risks to reproduce
 
 [Storage fault tests](#storage-fault-tests) reproduced WAL-001 and WAL-003.
-The remaining scenarios are inspection findings pending dedicated tests.
+WAL-003 is fixed for storage that honours flush requests. WAL-001 remains
+open. The remaining scenarios are inspection findings pending dedicated tests.
 
 | ID | Priority | Evidence and proposed test |
 | --- | --- | --- |
 | WAL-001 | High | `logSwitch` calls `updateLogAnchors` before `resetLogFiles`. Stop between the two. Check whether `openLogFile` rejects the old header and prevents restart. Repeat between header writes in mirrored groups. |
 | WAL-002 | High | `setupBackgroundThreads` deducts permits for persisted FULL slots but does not resubmit their archive jobs. Restart with two slots, one FULL and one CURRENT. Force another switch under a deadline and verify every retained LSN remains readable. A later archive must never advance the archive boundary over a missing file. |
-| WAL-003 | High | `handleFlushRequest_` advances the durable LSN after writes. The ordinary write path does not explicitly flush the active containers. Use a storage double that distinguishes written and forced bytes, with buffered writes and explicit forcing configured. After a successful flush, simulate losing all unforced writes. Check control files too. |
+| WAL-003 | Fixed | [Force data and control files](#wal-003-force-data-and-control-files). Buffered storage lost acknowledged records and could lose the initial control files. |
 | WAL-004 | High | `scanToEof` treats every exception from `read` as end of log and writes the resulting anchor. Inject a read failure in a known durable record. Distinguish that error from an incomplete final append and verify that recovery does not silently shorten the log. |
 | WAL-005 | High | With `log.disableFlushRequests=true` and a clean anchor, dirty-page eviction can bypass the requested WAL force. Use a storage double to check whether a data page can reach persistent storage before its log record. |
 | WAL-006 | High | The transaction manager calls `setCheckpointLsn(begin, lowWaterMark)` before `flush(end)`. This updates the live anchor seen by the cleaner. A switch can also persist the anchor. Force rollover between begin and end, pause before forcing the end and run cleanup. Crash after the anchor write. Verify that restart can still select a complete checkpoint and read all required older records. |
@@ -137,13 +138,9 @@ writer, flush through file 4 and recover all four payloads from the durable
 image. This demonstrates progress at this particular switch boundary.
 It does not establish a strict memory bound or progress at every lock wait.
 
-On JDK 25 the focused suite (`TestWalCrash`, `TestWalContract`,
-`TestLogManager` and `TestLsn`) passed all 15 tests. The four regular
-`TestWalCrash` cases also passed ten consecutive runs with assertions enabled.
-
-Two additional recovery assertions expose existing defects. Run them
-explicitly from the repository root. The command currently fails on both
-assertions. Enable each unconditionally when its defect is fixed.
+The buffered recovery check now runs by default. The interrupted switch
+check still fails on WAL-001. Run it explicitly from the repository root
+and enable it unconditionally when the switch protocol is fixed.
 
 ```powershell
 mvn -B -o -f build/pom.xml -pl :simpledbm-rss -am "-Dtest=TestWalCrash" "-Dwal.test.crashProbes=true" "-Dsurefire.failIfNoSpecifiedTests=false" test
@@ -153,6 +150,51 @@ mvn -B -o -f build/pom.xml -pl :simpledbm-rss -am "-Dtest=TestWalCrash" "-Dwal.t
 | --- | --- | --- |
 | WAL-001 | Take the synchronous image at the paused header write. The control files already select the successor. | Restart rejects the old header of `./a.1` with `SIMPLEDBM-ERW00013`. Even the previously acknowledged first record is inaccessible through normal startup. |
 | WAL-003 | Start from a synchronously formatted log, reopen with buffered writes, append three bytes and flush through `(1, 17)`. | The manager reports `(1, 17)` durable. Restart returns `(0, 0)`. No switch or archive work is required to lose this record. |
+
+## WAL-003 Force data and control files
+
+The writer groups consecutive records from one buffer by logical file.
+It writes the group to every configured copy, then calls `flush()` on each
+copy before publishing progress. The writer holds the flush lock during
+I/O and takes the anchor lock only to publish the result. An outgoing
+file has already been forced when the switch starts. There is no second
+force at that boundary. A large flush spanning buffers can still require
+several forces per file. Measure this cost before changing the batching.
+
+Two positions matter during a retry. The physical cursor
+(`durableCurrentLsn`) points just past the forced bytes, including any
+end marker. The published `durableLsn` advances to the last data record
+in the successful write. If forcing a successor fails, the buffer stays
+available. Retrying skips the completed portion even when the two files
+share one buffer. Keep both positions and the buffer lifetime explicit
+in a native implementation.
+
+The first full regression run captured an archive update between the
+separate writes of a control header and body. The first control copy had
+a new checksum and an old body. Restart failed with `SIMPLEDBM-ERW00011`.
+The writer now submits both parts in one write with the existing layout
+and flushes each copy. This closes that gap in the model. A real device
+can still tear a write and startup still reads only the first copy.
+
+A failed checkpoint control force leaves the update pending,
+even if the end record was already forced. An exception during the
+physical switch can leave a partially changed mapping. The manager then
+rejects further flushes, including queued requests. This does not repair
+the restart window in WAL-001 or establish checkpoint ordering in WAL-006.
+
+Before the fix, tests on `fd2d8052` reproduced loss of a buffered record,
+missing forces on a second group and a successor, and an unreadable
+control header after buffered creation. Regression tests cover those
+cases, retry of the second checkpoint control copy and failure of a
+control force during the switch. The tests model storage calls. They
+cannot provide durability with buffered `noforce` or when a caller's
+flush request is suppressed (WAL-005).
+
+All eight regular `TestWalCrash` cases passed 100 consecutive runs with
+assertions enabled on JDK 25. With the additional crash probe enabled
+only WAL-001 failed, reporting `SIMPLEDBM-ERW00013`.
+The full Maven rerun passed 9 common and 257 RSS tests. Windows denied
+symbolic link creation, so the storage test skipped that check internally.
 
 ## Candidate design
 

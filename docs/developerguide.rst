@@ -886,9 +886,12 @@ Flushing the Log
 When new log records are created, initially they are stored in the
 Log Buffers. The log records are flushed to disk either upon request
 or by the background thread that periodically flushes the Log.
-Clients can request the log to be flushed upto a specified LSN. Note
-that this is a blocking call, i.e., the client will be blocked until
-the flush is completed.
+Clients can request a blocking flush through a specified LSN. With
+explicit flush requests enabled, the writer flushes each configured
+log group before reporting the corresponding records as durable.
+It also flushes each control file whenever it updates that copy.
+The storage configuration must honour these requests. In particular,
+combining ``rw`` with ``noforce`` can lose acknowledged records on a crash.
 
 Example:
 
