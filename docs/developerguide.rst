@@ -3460,6 +3460,33 @@ Unlike the published algorithm, where the B-Tree index holds the
 database records in the leaf nodes, the implementation stores pointers 
 (Locations) to tuples (table rows). 
 
+Location identity and storage
+-----------------------------
+
+An index entry and a lock request can refer to the same row through
+separately constructed ``Location`` objects. Within a location type,
+comparison must return zero exactly when the objects are equal. Equal
+objects must also have the same hash code. Keep the identity immutable
+because index entries can share it and locks can outlive a page pin.
+
+For a non-unique index, locations break ties between equal keys. When
+the caller omits the starting location, the B-tree uses the default
+value from ``LocationFactory.newLocation()``. Use the same factory type
+when reopening the index. A buffer read consumes exactly one location
+and the result must remain valid after the buffer is reused.
+
+The tuple manager supplies ``TupleIdFactory``. A ``TupleId`` orders rows by
+container, page and slot. In the database it occupies ten bytes, with
+two signed 32-bit integers followed by a signed 16-bit slot, in big-endian
+order. The default value has all three fields set to -1. A slot of -1
+denotes a null location. Slots 0 through 32767 fit the encoding. The
+actual slot must also exist on the page. The diagnostic coordinates
+``getX()`` and ``getY()`` give the page and slot and omit the container.
+
+For test data, ``newLocation(String)`` reads the existing diagnostic form,
+for example ``TupleId(ns=84, pageId=PageId(1,2), slot=3)``. The namespace
+is implicit in the binary format.
+
 =============
 Tuple Manager
 =============

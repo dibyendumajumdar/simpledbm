@@ -32,6 +32,7 @@
 package org.simpledbm.rss.impl.tuple;
 
 import java.nio.ByteBuffer;
+import java.util.Objects;
 
 import org.simpledbm.common.util.Dumpable;
 import org.simpledbm.common.util.TypeSize;
@@ -43,7 +44,8 @@ import org.simpledbm.rss.api.tx.BaseLockable;
  * TupleId uniquely identifies the location of a tuple within the Relation. It
  * consists of the page ID and the slot number.
  * <p>
- * Immutable.
+ * Immutable. The stored form is a PageId followed by a signed 16-bit
+ * slot number. Slot -1 denotes a null location.
  * 
  * @author Dibyendu Majumdar
  * @since 08-Dec-2005
@@ -54,31 +56,33 @@ public final class TupleId extends BaseLockable implements Location, Dumpable {
     //    private static final ExceptionHandler exceptionHandler = ExceptionHandler.getExceptionHandler(log);
     //    private static final MessageCatalog mcat = MessageCatalog.getMessageCatalog();
 
+    static final byte NAMESPACE = 'T';
     private final PageId pageId;
     private final int slotNumber;
 
     public TupleId() {
-        super((byte) 'T');
-        pageId = new PageId();
-        slotNumber = -1;
+        this(new PageId(), -1);
     }
 
     public TupleId(TupleId other) {
-        super((byte) 'T');
-        pageId = other.pageId;
-        slotNumber = other.slotNumber;
+        this(other.pageId, other.slotNumber);
     }
 
+    /**
+     * @throws IllegalArgumentException if the slot is outside -1 through 32767
+     * @throws NullPointerException if pageId is null
+     */
     public TupleId(PageId pageId, int slotNumber) {
-        super((byte) 'T');
-        this.pageId = pageId;
+        super(NAMESPACE);
+        this.pageId = Objects.requireNonNull(pageId, "pageId");
+        if (slotNumber < -1 || slotNumber > Short.MAX_VALUE) {
+            throw new IllegalArgumentException("Invalid tuple slot " + slotNumber);
+        }
         this.slotNumber = slotNumber;
     }
 
     public TupleId(ByteBuffer bb) {
-        super((byte) 'T');
-        pageId = new PageId(bb);
-        slotNumber = bb.getShort();
+        this(new PageId(bb), bb.getShort());
     }
 
     public Location cloneLocation() {
@@ -116,7 +120,7 @@ public final class TupleId extends BaseLockable implements Location, Dumpable {
         TupleId other = (TupleId) location;
         int comp = pageId.compareTo(other.pageId);
         if (comp == 0) {
-            comp = slotNumber - other.slotNumber;
+            comp = Integer.compare(slotNumber, other.slotNumber);
         }
         return comp;
     }

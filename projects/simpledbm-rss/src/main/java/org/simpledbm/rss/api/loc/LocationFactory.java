@@ -34,7 +34,8 @@ package org.simpledbm.rss.api.loc;
 import java.nio.ByteBuffer;
 
 /**
- * A Factory for creating Location objects.
+ * Creates values of one location type. An index must use the same
+ * location encoding and ordering when it is reopened.
  * 
  * @author Dibyendu Majumdar
  * @since Oct-2005
@@ -42,21 +43,22 @@ import java.nio.ByteBuffer;
 public interface LocationFactory {
 
     /**
-     * Creates a new Location object.
+     * Creates the default location. A B-tree scan uses this as the
+     * lower bound when the caller supplies no starting location.
      */
     Location newLocation();
 
     /**
-     * Re-construct a location object from the byte stream.
+     * Reads one location at the current position and advances by its
+     * stored length. The result must remain valid when the buffer is reused.
      * 
      * @param bb ByteBuffer that wraps the input byte stream
      */
     Location newLocation(ByteBuffer bb);
 
     /**
-     * Used mainly for building test cases; this method should parse the input
-     * string and initialize itself. The contents of the string is expected to
-     * match the toString() output.
+     * Reconstructs a location from its {@code toString()} representation.
+     * This form is intended for diagnostics and test data.
      */
     Location newLocation(String s);
 

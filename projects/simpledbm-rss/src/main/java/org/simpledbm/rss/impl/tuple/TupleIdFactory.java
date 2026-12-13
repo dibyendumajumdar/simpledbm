@@ -32,6 +32,8 @@
 package org.simpledbm.rss.impl.tuple;
 
 import java.nio.ByteBuffer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import org.simpledbm.rss.api.loc.Location;
 import org.simpledbm.rss.api.loc.LocationFactory;
@@ -44,6 +46,10 @@ import org.simpledbm.rss.api.pm.PageId;
  * @since 08-Dec-2005
  */
 public class TupleIdFactory implements LocationFactory {
+    private static final Pattern TEXT = Pattern.compile(
+            "TupleId\\(ns=" + TupleId.NAMESPACE
+                    + ", pageId=PageId\\((-?\\d+),(-?\\d+)\\), slot=(-?\\d+)\\)");
+
     public Location newLocation() {
         return new TupleId();
     }
@@ -56,7 +62,14 @@ public class TupleIdFactory implements LocationFactory {
         return new TupleId(bb);
     }
 
+    /** Parses the diagnostic representation produced by {@link TupleId#toString()}. */
     public Location newLocation(String s) {
-        throw new UnsupportedOperationException();
+        Matcher match = TEXT.matcher(s);
+        if (!match.matches()) {
+            throw new IllegalArgumentException("Invalid TupleId representation");
+        }
+        PageId page = new PageId(Integer.parseInt(match.group(1)),
+                Integer.parseInt(match.group(2)));
+        return newTupleId(page, Integer.parseInt(match.group(3)));
     }
 }

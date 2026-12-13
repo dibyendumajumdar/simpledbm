@@ -307,12 +307,12 @@ public class TestBTreeManager extends BaseTestCase {
 
         public int compareTo(Location o) {
             RowLocation rl = (RowLocation) o;
-            return loc - rl.loc;
+            return Integer.compare(loc, rl.loc);
         }
 
         @Override
         public boolean equals(Object o) {
-            return compareTo((Location) o) == 0;
+            return o instanceof RowLocation other && loc == other.loc;
         }
 
         @Override
