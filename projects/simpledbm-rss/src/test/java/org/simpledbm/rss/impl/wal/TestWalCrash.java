@@ -40,16 +40,23 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 
+import org.simpledbm.common.impl.registry.ObjectRegistryImpl;
 import org.simpledbm.junit.BaseTestCase;
+import org.simpledbm.rss.api.pm.PageId;
 import org.simpledbm.rss.api.st.StorageContainer;
 import org.simpledbm.rss.api.wal.LogException;
 import org.simpledbm.rss.api.wal.LogManager;
 import org.simpledbm.rss.api.wal.LogReader;
 import org.simpledbm.rss.api.wal.Lsn;
+import org.simpledbm.rss.impl.bm.BufferManagerImpl;
+import org.simpledbm.rss.impl.latch.LatchFactoryImpl;
+import org.simpledbm.rss.impl.pm.PageManagerImpl;
+import org.simpledbm.rss.impl.st.StorageManagerImpl;
 import org.simpledbm.rss.impl.wal.CrashStorage.Mode;
 import org.simpledbm.rss.impl.wal.CrashStorage.Operation;
 
 import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertThrows;
 
 public class TestWalCrash extends BaseTestCase {
     private final Properties properties = new Properties();
@@ -113,6 +120,71 @@ public class TestWalCrash extends BaseTestCase {
             assertArrayEquals(payload, recovered.read(position).getData());
         } finally {
             recovered.shutdown();
+        }
+    }
+
+    public void testEvictionForcesLogWithLegacyFlushSetting() {
+        checkPageBarrier(true);
+    }
+
+    public void testCleaningRetriesFailedForceWithLegacyFlushSetting() {
+        checkPageBarrier(false);
+    }
+
+    private void checkPageBarrier(boolean evict) {
+        properties.setProperty("log.disableFlushRequests", "true");
+        CrashStorage storage = formattedLog(Mode.BUFFERED);
+        LogManager log = open(storage);
+        // A page write can survive immediately even if the WAL is buffered.
+        CrashStorage data = new CrashStorage(Mode.SYNCHRONOUS);
+        var containers = new StorageManagerImpl(platform, properties);
+        try {
+            containers.register(1, data.create("pages"));
+            var pages = new PageManagerImpl(platform,
+                    new ObjectRegistryImpl(platform, properties), containers,
+                    new LatchFactoryImpl(platform, properties), properties);
+            // Drive cleaning explicitly without a scheduled buffer writer.
+            var pool = new BufferManagerImpl(platform, log, pages, 1, 0);
+            PageId first = new PageId(1, 0);
+            int type = pages.getRawPageType();
+            var handle = pool.fixExclusive(first, true, type, 0);
+            byte[] payload = {42};
+            Lsn update;
+            try {
+                update = log.insert(payload, payload.length);
+                handle.setDirty(update);
+            } finally {
+                handle.unfix();
+            }
+            if (evict) {
+                pool.fixExclusive(new PageId(1, 1), true, type, 0).unfix();
+            } else {
+                var failure = new IllegalStateException("Failed WAL force");
+                storage.before = event -> {
+                    if (event.operation() == Operation.FORCE) {
+                        throw failure;
+                    }
+                };
+                try {
+                    assertSame(failure, assertThrows(IllegalStateException.class, pool::writeBuffers));
+                    assertTrue(data.history().isEmpty());
+                    assertEquals(1, pool.getDirtyPages().length);
+                } finally {
+                    storage.before = event -> {};
+                }
+                pool.writeBuffers();
+            }
+            assertEquals(update, pages.retrieve(first).getPageLsn());
+            LogManager recovered = open(storage.crashImage(Mode.BUFFERED));
+            try {
+                assertEquals(update, recovered.getDurableLsn());
+                assertArrayEquals(payload, recovered.read(update).getData());
+            } finally {
+                recovered.shutdown();
+            }
+        } finally {
+            containers.shutdown();
+            log.shutdown();
         }
     }
 

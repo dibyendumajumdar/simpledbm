@@ -131,7 +131,8 @@ exclusive checkpoint latch. [WAL-006](wal.md#wal-006-publish-only-complete-check
   them. Restart excludes prepared transactions from undo and clears the
   transaction table after recovery. Decide how a durable prepare without
   end should resolve for local transactions before changing the protocol.
-  See [WAL-005](wal.md#risks-to-reproduce) for physical durability.
+  [WAL-005](wal.md#wal-005-honour-explicit-flush-requests) keeps both flushes active even
+  when a legacy configuration requests suppression.
 - [FSM-005 and FSM-006](fsm.md#container-recovery) cover interrupted
   physical deletion, completed drops, ID reuse and bootstrap page redo.
 - The [index restart tests](im.md#restart-coverage) now take a checkpoint

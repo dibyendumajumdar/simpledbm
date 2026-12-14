@@ -125,10 +125,9 @@ Server Options
 |                                     | current factory default is 60,000 seconds. Set this        |
 |                                     | explicitly for a shorter interval.                         |
 +-------------------------------------+------------------------------------------------------------+
-| ``log.disableFlushRequests``        | Defaults to false. Setting this to true can bypass         |
-|                                     | explicit transaction and page flush requests. A data       |
-|                                     | page could reach disk before its log record. Leave         |
-|                                     | this false for recoverable operation.                      |
+| ``log.disableFlushRequests``        | Deprecated. The log manager ignores this option and        |
+|                                     | warns if set to true. Explicit flush requests always       |
+|                                     | apply to page writes, checkpoints and transactions.        |
 +-------------------------------------+------------------------------------------------------------+
 | ``storage.basePath``                | Defines the base location of the                           |
 |                                     | SimpleDBM database. All files and directories are created  |

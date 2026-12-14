@@ -78,7 +78,7 @@ also makes flush progress depend on the archive worker when the pool fills.
 ## Risks to reproduce
 
 [Storage fault tests](#storage-fault-tests) reproduced WAL-001, WAL-002,
-WAL-003, WAL-004 and WAL-006. The table distinguishes
+WAL-003, WAL-004, WAL-005 and WAL-006. The table distinguishes
 implemented fixes from scenarios still to investigate.
 
 | ID | Priority | Evidence and proposed test |
@@ -87,11 +87,12 @@ implemented fixes from scenarios still to investigate.
 | WAL-002 | Fixed | [Resume archiving after restart](#wal-002-resume-archiving-after-restart). Reconstruct the contiguous backlog, track reusable slots individually and wake writers on archive failure. |
 | WAL-003 | Fixed | [Force data and control files](#wal-003-force-data-and-control-files). Buffered storage lost acknowledged records and could lose the initial control files. |
 | WAL-004 | Read failure fixed | [Recovery at a file boundary](#recovery-at-a-file-boundary). Failed reads now stop startup before any control rewrite. Some damage beyond the persisted prefix remains ambiguous in version 1. |
-| WAL-005 | High | With `log.disableFlushRequests=true` and a clean anchor, dirty-page eviction can bypass the requested WAL force. Use a storage double to check whether a data page can reach persistent storage before its log record. |
+| WAL-005 | Fixed | [Honour explicit flush requests](#wal-005-honour-explicit-flush-requests). A legacy setting let dirty pages reach disk before their log records. |
 | WAL-006 | Fixed | [Publish only complete checkpoints](#wal-006-publish-only-complete-checkpoints). Keep the previous recovery range until the end record and all control copies have been forced. |
 | WAL-007 | Fixed | [Record framing](#recovery-at-a-file-boundary). Reject empty payloads and invalid ranges before insertion. Read existing records independently of the append buffer size. |
 | WAL-008 | High | FSM header, map and raw page format handlers call `pageFactory.store` directly. Trace normal creation and extension separately from restart. Check that the associated log record is durable before a page can persist, or demonstrate why an interrupted format is safe. |
 | WAL-009 | Medium | `LogFactoryImpl.LogMgrParms.setDefaults` supplies 60,000 to a scheduler using seconds, while the stored anchor field is 6. The factory also computes the default buffer count before parsing the group file count. Capture scheduler arguments and pool occupancy with defaults and overrides. Decide intended defaults before changing behaviour. |
+| WAL-010 | Performance | [Repeated buffer scans](#wal-010-repeated-buffer-scans). Measure the cost of visiting already durable records on each flush. |
 
 ## First-pass tests
 
@@ -156,6 +157,71 @@ mvn -B -o -f build/pom.xml -pl :simpledbm-rss -am "-Dtest=TestWalCrash" "-Dsuref
 | WAL-001 | Take the synchronous image at the paused header write. The control files already select the successor. | Restart rejects the old header of `./a.1` with `SIMPLEDBM-ERW00013`. Even the previously acknowledged first record is inaccessible through normal startup. |
 | WAL-003 | Start from a synchronously formatted log, reopen with buffered writes, append three bytes and flush through `(1, 17)`. | The manager reports `(1, 17)` durable. Restart returns `(0, 0)`. No switch or archive work is required to lose this record. |
 
+## WAL-005 Honour explicit flush requests
+
+On `5e98df0a`, with `log.disableFlushRequests=true` and no pending
+checkpoint, eviction wrote a page at LSN (1,17) while the recovered WAL
+was empty. Cleaning bypassed an injected force failure and returned
+success. Both paths already called `flush(pageLsn)` before storing the
+page. The WAL silently skipped the request.
+
+The same public method serves page writes, transaction barriers and
+checkpoint publication. Always honour the request. Existing configurations
+still load and a true value generates a warning. The deprecated
+`getDisableExplicitFlushRequests()` reports false. Deployments that
+previously skipped forces may see higher commit latency. A future
+relaxed commit policy would need separate recovery tests, especially
+for a durable prepare without an end record.
+
+`TestWalCrash` uses a one-frame buffer pool and the real page manager
+with synchronous page storage and a buffered WAL. Eviction must leave
+the page's record readable on restart. A failed force during cleaning
+must leave the page dirty and issue no page write. Retrying must make
+both the page and its record recoverable.
+
+All 33 crash tests passed 20 consecutive runs with assertions enabled
+and two active processors on JDK 25. Maven passed 9 common and 283 RSS
+tests. The storage test skipped its symbolic link check because Windows
+denied the required privilege.
+
+For a native port, propagate force errors to the buffer manager before
+starting the page write. Keep the dirty frame available for retry.
+The storage layer must honour the force. Buffered storage with
+`noforce` and direct FSM format writes (WAL-008) remain separate risks.
+
+## WAL-010 Repeated buffer scans
+
+The concurrent B-tree tests use a 5 MiB buffer and previously suppressed
+transaction flushes. With WAL-005, each targeted flush walks the oldest
+buffer's ordered map from the beginning, skipping records below
+`durableCurrentLsn` while holding the buffer and anchor locks. Flushing
+after every insert visits n(n+1)/2 entries as a single buffer fills.
+
+On this Windows machine, `TestBTreeManager` took 1,793 seconds after
+WAL-005 compared with 69.5 seconds in the preceding run. The three
+concurrent workloads took 570, 592 and 619 seconds respectively.
+This comparison includes the additional physical writes and forces as
+well as the scans. It cannot isolate their individual costs.
+
+A local JDK 25 timing probe used two active processors, a fresh
+`TreeMap<Lsn, LogRecordBuffer>` per run and consecutive 100-byte records
+starting at (1,17). After each insert, sum the lengths from the current
+record inclusive, checking the final total equals 100n. Compare filtering
+the full map with iterating `tailMap(durableCurrentLsn, true).values()`.
+After 100 alternating warm-up runs of 1,000 records, the median of five
+runs per method was as follows.
+
+| Records | Full scan | Start at cursor |
+| ---: | ---: | ---: |
+| 160 | 0.060 ms | 0.020 ms |
+| 10,000 | 294 ms | 1.66 ms |
+| 50,000 | 25,011 ms | 10.0 ms |
+
+This measures insertion and traversal alone, with the Maven suite running
+concurrently. Benchmark the actual WAL with identical force settings
+before changing the loop. Include small buffers, already durable targets,
+markers, retries after partial progress and a queued successor buffer.
+
 ## WAL-006 Publish only complete checkpoints
 
 On `af817353`, a switch between checkpoint begin B and end E wrote B to
@@ -184,7 +250,7 @@ lock. The flusher owns the encoded bytes until all writes complete.
 The anchor lock is released during I/O. No disk fields were added.
 
 `TestWalCrash` checks a failed end force across a two-slot switch, cleanup
-before and after retry, a short flush with explicit requests disabled,
+before and after retry, a short flush with the legacy setting enabled,
 a recovery file older than B, and failure of the second control force
 after E was already durable. These cases cover checkpoint retention.
 Pinning history for independent readers remains a separate requirement.
@@ -368,8 +434,8 @@ missing forces on a second group and a successor, and an unreadable
 control header after buffered creation. Regression tests cover those
 cases, retry of the second checkpoint control copy and failure of a
 control force during the switch. The tests model storage calls. They
-cannot provide durability with buffered `noforce` or when a caller's
-flush request is suppressed (WAL-005).
+cannot provide durability with buffered `noforce`. [WAL-005](wal.md#wal-005-honour-explicit-flush-requests)
+covers the separate issue of skipped flush requests.
 
 All eight regular `TestWalCrash` cases passed 100 consecutive runs with
 assertions enabled on JDK 25. With the additional crash probe enabled

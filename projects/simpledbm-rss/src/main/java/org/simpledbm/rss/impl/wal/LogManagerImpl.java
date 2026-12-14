@@ -479,14 +479,6 @@ public final class LogManagerImpl implements LogManager {
             .synchronizedList(new LinkedList<Exception>());
 
     /**
-     * If set, disables log flushes when explicitly requested by the buffer
-     * manager or transactions. Log flushes still happen during log switches or
-     * when there is a checkpoint. This option can improve performance at the
-     * expense of lost transactions after recovery.
-     */
-    private final boolean disableExplicitFlushRequests;
-
-    /**
      * The size of a log buffer.
      * <p>
      * MT safe, because it is updated only once.
@@ -592,6 +584,8 @@ public final class LogManagerImpl implements LogManager {
 
     static Message m_EW0038 = new Message('R', 'W', MessageType.ERROR, 38,
             "A log record must contain a nonempty prefix of the supplied data");
+    static Message m_WW0039 = new Message('R', 'W', MessageType.WARN, 39,
+            "Ignoring log.disableFlushRequests=true because page writes require a durable log");
 
     /* (non-Javadoc)
      * @see org.simpledbm.rss.api.wal.LogManager#insert(byte[], int)
@@ -672,9 +666,8 @@ public final class LogManagerImpl implements LogManager {
      */
     public final void flush(Lsn upto) {
         assertIsOpen();
-        if (!getDisableExplicitFlushRequests() || pendingCheckpoint != null || upto == null) {
-            handleFlushRequest(new FlushRequest(upto));
-        }
+        // Page writes depend on this barrier even between checkpoints.
+        handleFlushRequest(new FlushRequest(upto));
     }
 
     /* (non-Javadoc)
@@ -1074,6 +1067,8 @@ public final class LogManagerImpl implements LogManager {
 
     /**
      * Creates a default LogImpl.
+     *
+     * @param disableExplicitFlushRequests legacy option, ignored to preserve WAL ordering
      */
     public LogManagerImpl(PlatformObjects po,
             StorageContainerFactory storageFactory, int logBufferSize,
@@ -1087,7 +1082,9 @@ public final class LogManagerImpl implements LogManager {
         this.logBufferSize = logBufferSize;
         this.maxBuffers = maxBuffers;
         this.logFlushInterval = logFlushInterval;
-        this.disableExplicitFlushRequests = disableExplicitFlushRequests;
+        if (disableExplicitFlushRequests) {
+            logger.warn(getClass(), "LogManagerImpl", new MessageInstance(m_WW0039).toString());
+        }
 
         archiveLock = new ReentrantLock();
         flushLock = new ReentrantLock();
@@ -3188,13 +3185,11 @@ public final class LogManagerImpl implements LogManager {
     }
 
     /**
-     * If set, disables log flushes when explicitly requested by the buffer
-     * manager or transactions. Log flushes still happen during log switches or
-     * when there is a checkpoint. This option can improve performance at the
-     * expense of lost transactions after recovery.
+     * @deprecated Explicit flush requests are always honoured.
      */
+    @Deprecated
     public boolean getDisableExplicitFlushRequests() {
-        return disableExplicitFlushRequests;
+        return false;
     }
 
 }

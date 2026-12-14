@@ -35,7 +35,7 @@ Each page has its own latch. The volatile LSN alone cannot keep the page
 contents stable while they are serialized. The buffer manager must prevent
 concurrent modification from the time it samples the LSN through completion
 of the write. Its `flushUsingWriteAheadLogProtocol` requests a WAL flush
-before calling `store` for a logged page. See [WAL-005](wal.md#risks-to-reproduce).
+before calling `store` for a logged page. See [WAL-005](wal.md#wal-005-honour-explicit-flush-requests).
 
 During `bm`, inject failures in both the WAL flush and page write. Check
 that `cleanBCB` releases the being-written flag, retains the dirty page

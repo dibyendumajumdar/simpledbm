@@ -110,7 +110,8 @@ end markers must stay out of the logical stream.
   that LSN. A failed barrier must prevent the store and leave the page
   available for retry. Cover eviction, cleaning, shutdown and direct
   format writes. Relaxing transaction acknowledgement cannot relax this
-  barrier.
+  barrier. [WAL-005](wal.md#wal-005-honour-explicit-flush-requests) treats the legacy
+  `log.disableFlushRequests` option as a no-op and warns on true.
 - Preserve the current transaction protocol. A logged commit normally
   forces prepare and then end. Abort forces its abort record before
   undo. Partial rollback requests a flush through the last transaction
@@ -231,7 +232,7 @@ provides the required guarantees.
 | How should files switch? | Compare the current circular pool with [stable logical files and background preparation](wal.md#candidate-design). | Measure switch latency, reserve exhaustion and disk use. Define how partially used legacy logs reopen before any layout change. |
 | Must one record span files? | Allow a single logical record to cross memory buffers first. Preserve the current disk framing initially. | Measure checkpoint, tuple and structural record sizes and wasted tails. Disk spanning needs a compatible format, fragment checksums, reverse traversal, retention and partial-tail recovery. |
 | Which copies are required? | Preserve configured local copies and fail a durability request if a required copy fails. | Specify degraded operation, control-copy selection, repair, supported storage modes and behaviour on disk exhaustion. |
-| Is relaxed commit needed? | Keep page and checkpoint barriers mandatory. Keep both transaction barriers until the prepare-only case is resolved. | Decide whether to reject unsafe settings or provide a separate explicit commit policy. Resolve the default interval discrepancy in WAL-009. |
+| Is relaxed commit needed? | Keep page and checkpoint barriers mandatory. Keep both transaction barriers until the prepare-only case is resolved. | Any future relaxed commit policy needs its own explicit setting and recovery tests. Resolve the default interval discrepancy in WAL-009. |
 | Is historical export or replication needed? | Defer both. Keep required local history independent of optional consumers. | Specify backup horizon, lag budget, resynchronisation and whether a remote acknowledgement means receipt, force or apply. |
 | How long can readers retain files? | Protect active reads and recovery. | Define snapshot versus live scan behaviour, expired starts, abandoned readers, disk budgets and cancellation. |
 

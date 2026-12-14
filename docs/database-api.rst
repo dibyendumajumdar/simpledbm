@@ -168,10 +168,9 @@ Server Options
 |                                     | current factory default is 60,000 seconds. Set this        |
 |                                     | explicitly for a shorter interval.                         |
 +-------------------------------------+------------------------------------------------------------+
-| ``log.disableFlushRequests``        | Defaults to false. Setting this to true can bypass         |
-|                                     | explicit transaction and page flush requests. A data       |
-|                                     | page could reach disk before its log record. Leave         |
-|                                     | this false for recoverable operation.                      |
+| ``log.disableFlushRequests``        | Deprecated. The log manager ignores this option and        |
+|                                     | warns if set to true. Explicit flush requests always       |
+|                                     | apply to page writes, checkpoints and transactions.        |
 +-------------------------------------+------------------------------------------------------------+
 | ``storage.basePath``                | Defines the base location of the                           |
 |                                     | SimpleDBM database. All files and directories are created  |
@@ -274,10 +273,11 @@ Some of the server options impact the performance or recoverability
 of SimpleDBM. These are discussed below.
 
 log.disableFlushRequests
-  Leave this setting false for recoverable operation. The buffer manager
-  and transaction manager both use the same flush request. Suppressing
-  it can lose acknowledged commits and allow a data page to reach disk
-  before the log records needed to recover that page.
+  Remove this deprecated setting from existing configurations. A value
+  of true now produces a warning and has no effect. Earlier versions
+  could write a dirty page before its log record reached disk. The same
+  option also suppressed transaction flushes. Applications that used it
+  may see higher commit latency after upgrading.
 
 storage.openMode
   This is set to a ``mode`` supported by the standard Java ``RandomAccessFile``. 
