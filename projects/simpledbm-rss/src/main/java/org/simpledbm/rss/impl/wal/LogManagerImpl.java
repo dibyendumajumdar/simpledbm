@@ -445,8 +445,8 @@ public final class LogManagerImpl implements LogManager {
 
     /**
      * Protects access to the LogAnchor object. Must be acquired after
-     * {@link #bufferLock} if both are needed. Must be held when
-     * {@link #anchorWriteLock} is acquired.
+     * {@link #bufferLock} or {@link #anchorWriteLock} if also needed.
+     * Never wait for control I/O while holding this lock.
      */
     private final ReentrantLock anchorLock;
 
@@ -465,9 +465,9 @@ public final class LogManagerImpl implements LogManager {
     private final Condition buffersAvailable;
 
     /**
-     * Ensures that only one thread writes the anchor out at any point in time.
-     * Can be acquired only if {@link #anchorLock} is held. Once this lock is
-     * acquired, anchorLock can be released.
+     * Serializes control snapshots through force and installation. Acquire
+     * before the slot read lock and anchorLock. Inserts need neither this
+     * lock nor the slot read lock.
      */
     private final ReentrantLock anchorWriteLock;
 
@@ -650,12 +650,13 @@ public final class LogManagerImpl implements LogManager {
             try {
                 Lsn nextLsn = advanceToNextRecord(anchor.currentLsn, reclen);
                 if (nextLsn.getOffset() > getEofPos()) {
+                    Lsn successor = advanceToNextFile(anchor.currentLsn);
                     // Add EOF record
                     // System.err.println("ADDING EOF AT " + anchor.currentLsn);
                     addToBuffer(anchor.currentLsn, new byte[1], 0,
                             physicalPredecessor);
                     physicalPredecessor = anchor.currentLsn;
-                    anchor.currentLsn = advanceToNextFile(anchor.currentLsn);
+                    anchor.currentLsn = successor;
                     nextLsn = advanceToNextRecord(anchor.currentLsn, reclen);
                 }
                 addToBuffer(anchor.currentLsn, data, length, physicalPredecessor);
@@ -836,17 +837,17 @@ public final class LogManagerImpl implements LogManager {
     }
 
     final void setCheckpointLsn(Lsn lsn) {
-        anchorLock.lock();
+        anchorWriteLock.lock();
         try {
-            anchorWriteLock.lock();
+            anchorLock.lock();
             try {
                 anchor.checkpointLsn = new Lsn(lsn);
                 anchorDirty = true;
             } finally {
-                anchorWriteLock.unlock();
+                anchorLock.unlock();
             }
         } finally {
-            anchorLock.unlock();
+            anchorWriteLock.unlock();
         }
     }
 
@@ -854,18 +855,18 @@ public final class LogManagerImpl implements LogManager {
      * @see org.simpledbm.rss.api.wal.LogManager#setCheckpointLsn(org.simpledbm.rss.api.wal.Lsn, org.simpledbm.rss.api.wal.Lsn)
      */
     public final void setCheckpointLsn(Lsn lsn, Lsn oldestInterestingLsn) {
-        anchorLock.lock();
+        anchorWriteLock.lock();
         try {
-            anchorWriteLock.lock();
+            anchorLock.lock();
             try {
                 anchor.checkpointLsn = new Lsn(lsn);
                 anchor.oldestInterestingLsn = new Lsn(oldestInterestingLsn);
                 anchorDirty = true;
             } finally {
-                anchorWriteLock.unlock();
+                anchorLock.unlock();
             }
         } finally {
-            anchorLock.unlock();
+            anchorWriteLock.unlock();
         }
     }
 
@@ -944,7 +945,7 @@ public final class LogManagerImpl implements LogManager {
      * @return New value of Lsn
      */
     Lsn advanceToNextFile(Lsn lsn) {
-        return new Lsn(lsn.getIndex() + 1, FIRST_LSN.getOffset());
+        return new Lsn(Math.incrementExact(lsn.getIndex()), FIRST_LSN.getOffset());
     }
 
     /**
@@ -1308,18 +1309,18 @@ public final class LogManagerImpl implements LogManager {
     }
 
     /**
-     * Resets a log file by initializing the header record.
+     * Only the flush writer owns this reserved slot. Until publication
+     * all control copies still describe it as unused. Clear the length
+     * and identity of the first record so a reused file starts empty.
      */
-    private void resetLogFiles(int logfile) {
-        ByteBuffer bb = ByteBuffer.allocate(LogFileHeader.SIZE);
-
+    private void prepareLogFiles(short slot, int index) {
+        ByteBuffer bb = ByteBuffer.allocate(LogFileHeader.SIZE + TypeSize.INTEGER + Lsn.SIZE);
         for (int i = 0; i < anchor.n_LogGroups; i++) {
-            LogFileHeader header = new LogFileHeader(anchor.groups[i].id,
-                    anchor.logIndexes[logfile]);
             bb.clear();
-            header.store(bb);
-            bb.flip();
-            files[i][logfile].write(0, bb.array(), 0, bb.limit());
+            new LogFileHeader(anchor.groups[i].id, index).store(bb);
+            bb.putInt(0).putLong(0);
+            files[i][slot].write(0, bb.array(), 0, bb.position());
+            files[i][slot].flush();
         }
     }
 
@@ -1486,7 +1487,8 @@ public final class LogManagerImpl implements LogManager {
      */
     private void logSwitch() {
         ArchiveRequest outgoing = null;
-        ByteBuffer bb;
+        short next;
+        int index;
         anchorLock.lock();
         try {
             short current = anchor.currentLogFile;
@@ -1509,31 +1511,50 @@ public final class LogManagerImpl implements LogManager {
                 }
             }
             assertIsOpen();
-            short next = reusableSlots.removeFirst();
+            index = Math.incrementExact(anchor.currentLogIndex);
+            next = reusableSlots.removeFirst();
             assert anchor.fileStatus[next] == LOG_FILE_UNUSED;
-            if (outgoing != null) {
-                anchor.fileStatus[current] = LOG_FILE_FULL;
-            }
-            anchor.currentLogIndex++;
-            anchor.fileStatus[next] = LOG_FILE_CURRENT;
-            anchor.logIndexes[next] = anchor.currentLogIndex;
-            anchor.currentLogFile = next;
-            bb = ByteBuffer.allocate(anchor.getStoredLength());
-            anchor.store(bb);
-            bb.flip();
-            anchorWriteLock.lock();
         } finally {
             anchorLock.unlock();
         }
+
+        // Other control writers can still publish the old mapping here.
+        prepareLogFiles(next, index);
+        anchorWriteLock.lock();
         try {
-            // A preceding archive control update may have failed while
-            // this switch was waiting for the control writer.
             assertIsOpen();
+            ByteBuffer bb;
+            anchorLock.lock();
+            try {
+                bb = ByteBuffer.allocate(anchor.getStoredLength());
+                anchor.store(bb, next, index);
+                bb.flip();
+            } finally {
+                anchorLock.unlock();
+            }
             updateLogAnchors(bb);
+
+            // Install just the mapping. Appends may have advanced the
+            // in-memory end of log during the control writes.
+            anchorLock.lock();
+            try {
+                if (outgoing != null) {
+                    anchor.fileStatus[outgoing.fileno] = LOG_FILE_FULL;
+                }
+                anchor.fileStatus[next] = LOG_FILE_CURRENT;
+                anchor.logIndexes[next] = index;
+                anchor.currentLogFile = next;
+                anchor.currentLogIndex = index;
+            } finally {
+                anchorLock.unlock();
+            }
+        } catch (RuntimeException e) {
+            // Prevent a queued archiver from overwriting a partial switch.
+            errored = true;
+            throw e;
         } finally {
             anchorWriteLock.unlock();
         }
-        resetLogFiles(anchor.currentLogFile);
         if (outgoing != null) {
             submitArchiveRequest(outgoing);
         }
@@ -1638,11 +1659,9 @@ public final class LogManagerImpl implements LogManager {
 
         LinkedList<LogWriteRequest> iorequests = new LinkedList<LogWriteRequest>();
         boolean done = false;
-        int totalFlushCount = 0;
 
         while (!done) {
 
-            int flushCount = 0;
             boolean deleteBuffer = false;
             LogBuffer buf = null;
             LogWriteRequest currentRequest = null;
@@ -1689,7 +1708,6 @@ public final class LogManagerImpl implements LogManager {
                         if (rec.getDataLength() != 0) {
                             currentRequest.lastDataLsn = rec.getLsn();
                         }
-                        flushCount++;
                     }
                     if (flushedAllRecs) {
                         if (buf != currentBuffer) {
@@ -1708,7 +1726,6 @@ public final class LogManagerImpl implements LogManager {
                 bufferLock.unlock();
             }
 
-            totalFlushCount += flushCount;
             for (LogWriteRequest ioreq : iorequests) {
                 doLogWrite(ioreq);
             }
@@ -1726,23 +1743,22 @@ public final class LogManagerImpl implements LogManager {
             iorequests.clear();
         }
 
-        if (totalFlushCount > 0 || anchorDirty) {
-            ByteBuffer bb;
-            anchorLock.lock();
-            try {
-                if (!anchorDirty) {
-                    return;
-                }
-                bb = ByteBuffer.allocate(anchor.getStoredLength());
-                anchor.store(bb);
-                bb.flip();
-                anchorWriteLock.lock();
-            } finally {
-                anchorLock.unlock();
-            }
+        if (anchorDirty) {
+            anchorWriteLock.lock();
             try {
                 assertIsOpen();
-                updateLogAnchors(bb);
+                if (anchorDirty) {
+                    ByteBuffer bb;
+                    anchorLock.lock();
+                    try {
+                        bb = ByteBuffer.allocate(anchor.getStoredLength());
+                        anchor.store(bb);
+                        bb.flip();
+                    } finally {
+                        anchorLock.unlock();
+                    }
+                    updateLogAnchors(bb);
+                }
             } finally {
                 anchorWriteLock.unlock();
             }
@@ -1834,37 +1850,24 @@ public final class LogManagerImpl implements LogManager {
      */
     private void handleNextArchiveRequest_(ArchiveRequest request) {
 
-        // System.err.println(Thread.currentThread().getName() + ": handleNextArchiveRequest_: Archiving log index " + request.logIndex + " file " + request.fileno);
         archiveLogFile(request.fileno);
-
-        ByteBuffer bb = null;
-
+        anchorWriteLock.lock();
         try {
-            /*
-             * The log file has been archived, and now we need to update the
-             * LogAnchor. We use an exclusivelock to prevent readers from
-             * accessing a log file as it is being switched to archived status.
-             */
+            if (errored) {
+                return;
+            }
+            ByteBuffer bb;
             readLocks[request.fileno].lock();
             try {
                 anchorLock.lock();
                 try {
-                    anchor.archivedLogIndex = request.logIndex;
-                    // System.err.println(Thread.currentThread().getName() + ": handleNextArchiveRequest_: LOG FILE STATUS OF " + request.fileno + " CHANGED TO UNUSED");
                     assert anchor.fileStatus[request.fileno] == LOG_FILE_FULL;
+                    anchor.archivedLogIndex = request.logIndex;
                     anchor.fileStatus[request.fileno] = LOG_FILE_UNUSED;
                     anchor.logIndexes[request.fileno] = 0;
-                    int n = anchor.getStoredLength();
-                    bb = ByteBuffer.allocate(n);
+                    bb = ByteBuffer.allocate(anchor.getStoredLength());
                     anchor.store(bb);
                     bb.flip();
-                    /*
-                     * Since we do not want to hold on to the anchorlock while
-                     * the anchor is being written, we obtain the anchor write
-                     * lock which prevents multiple writes to the anchor
-                     * concurrently.
-                     */
-                    anchorWriteLock.lock();
                 } finally {
                     anchorLock.unlock();
                 }
@@ -1878,8 +1881,7 @@ public final class LogManagerImpl implements LogManager {
             errored = true;
             throw e;
         } finally {
-            if (anchorWriteLock.isHeldByCurrentThread())
-                anchorWriteLock.unlock();
+            anchorWriteLock.unlock();
         }
         /*
          * Inform the log flush thread that a log file is now available.
@@ -2834,8 +2836,14 @@ public final class LogManagerImpl implements LogManager {
         }
 
         public void store(ByteBuffer bb) {
+            store(bb, currentLogFile, currentLogIndex);
+        }
+
+        // Encode a proposed switch without changing the live slot table.
+        private void store(ByteBuffer bb, short slot, int index) {
+            boolean switching = index != currentLogIndex;
             int i;
-        	bb.put(LOG_ANCHOR_MAGIC);
+            bb.put(LOG_ANCHOR_MAGIC);
         	bb.putInt(LOG_ANCHOR_VERSION);
             bb.putShort(n_CtlFiles);
             for (i = 0; i < n_CtlFiles; i++) { // ctlFiles
@@ -2847,10 +2855,18 @@ public final class LogManagerImpl implements LogManager {
             }
             bb.putShort(n_LogFiles);
             for (i = 0; i < n_LogFiles; i++) {
-                bb.putShort(fileStatus[i]);
+                short status = fileStatus[i];
+                if (switching) {
+                    if (i == slot) {
+                        status = LOG_FILE_CURRENT;
+                    } else if (status == LOG_FILE_CURRENT) {
+                        status = LOG_FILE_FULL;
+                    }
+                }
+                bb.putShort(status);
             }
             for (i = 0; i < n_LogFiles; i++) {
-                bb.putInt(logIndexes[i]);
+                bb.putInt(switching && i == slot ? index : logIndexes[i]);
             }
             if (archiveMode)
                 bb.put((byte) 1);
@@ -2859,8 +2875,8 @@ public final class LogManagerImpl implements LogManager {
             archivePath.store(bb);
             bb.putInt(logBufferSize);
             bb.putInt(logFileSize);
-            bb.putShort(currentLogFile);
-            bb.putInt(currentLogIndex);
+            bb.putShort(slot);
+            bb.putInt(index);
             bb.putInt(archivedLogIndex);
             currentLsn.store(bb);
             maxLsn.store(bb);

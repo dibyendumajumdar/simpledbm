@@ -721,6 +721,14 @@ per group, it takes a reusable slot, switches files and queues the
 outgoing file for archiving. With only one slot, the writer must wait
 for that file to be archived before reusing it.
 
+The writer prepares the next file in every log group while the slot
+is still marked unused. It writes the new header, clears the first
+record's length and LSN, and flushes each copy. Only then does it
+write and flush the new mapping in the control files. This ordering
+allows restart to ignore a partially prepared file or open a fully
+prepared empty successor. Inserts can continue in memory during both
+steps while buffer capacity remains.
+
 The archive worker copies full files in logical order. A slot becomes
 reusable only after the archive and the control copies recording its
 release have been flushed. On restart the Log Manager reconstructs

@@ -29,7 +29,7 @@ then link it in the table and update its status as work progresses.
 | 10 | `loc` | Shared location API and factory contracts | [loc.md](loc.md) | First pass complete, index follow-up recorded |
 | 11 | `im` | Index API and B-tree implementation. Search, splits, merges, scans and recovery | [im.md](im.md) | Four passes complete, follow-ups recorded |
 | 12 | `tuple` | Tuple storage, updates, deletion, scans and recovery | [tuple.md](tuple.md) | Three passes complete, follow-ups recorded |
-| 13 | `wal` | Finalise the specification, reproduce failures, implement and benchmark the replacement, then run the full regression suite | [Requirements](WAL-REQUIREMENTS.md) and [review](wal.md) | [Sealed-tail recovery](wal.md#recovery-at-a-file-boundary) implemented. Next [WAL-001](WAL-SWITCH.md#implementation-and-test-order). |
+| 13 | `wal` | Finalise the specification, reproduce failures, implement and benchmark the replacement, then run the full regression suite | [Requirements](WAL-REQUIREMENTS.md) and [review](wal.md) | [WAL-001 fixed](wal.md#wal-001-prepare-the-successor-before-publication). Next [checkpoint publication and retention](WAL-REQUIREMENTS.md#r6-checkpoint-publication-and-retention) (WAL-006). |
 
 ### Dependency notes
 

@@ -31,6 +31,7 @@
  */
 package org.simpledbm.rss.impl.wal;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
@@ -161,11 +162,17 @@ public class TestWalCrash extends BaseTestCase {
     }
 
     private static void failForce(CrashStorage storage, LogManager log, Lsn target, String file) {
+        failForce(storage, log, target, file, 1);
+    }
+
+    private static void failForce(CrashStorage storage, LogManager log, Lsn target, String file,
+            int occurrence) {
         RuntimeException failure = new IllegalStateException("Injected force failure on " + file);
         long caller = Thread.currentThread().threadId();
+        int[] forces = {0};
         storage.before = event -> {
             if (event.thread() == caller && event.operation() == Operation.FORCE
-                    && file.equals(event.name())) {
+                    && file.equals(event.name()) && ++forces[0] == occurrence) {
                 throw failure;
             }
         };
@@ -230,7 +237,8 @@ public class TestWalCrash extends BaseTestCase {
             bytes[0] = 1;
             second = log.insert(bytes, bytes.length);
             assertEquals(2, second.getIndex());
-            failForce(storage, log, second, "./a.1");
+            // Allow the header force, then fail the data force.
+            failForce(storage, log, second, "./a.1", 2);
             assertEquals(first, log.getDurableLsn());
             log.flush(second);
             image = storage.crashImage(Mode.BUFFERED);
@@ -281,6 +289,11 @@ public class TestWalCrash extends BaseTestCase {
         checkSealedTail(true, false);
     }
 
+    public void testEmptySuccessorClearsPreviousRecordOnReuse() throws Exception {
+        properties.setProperty("log.group.files", "1");
+        checkSealedTail(true, false);
+    }
+
     public void testLegacyControlPointsAtMarker() throws Exception {
         checkSealedTail(false, true);
     }
@@ -298,9 +311,10 @@ public class TestWalCrash extends BaseTestCase {
             // Stop before the switch control write, or after publication
             // and header initialization but before the first data write.
             RuntimeException stop = new IllegalStateException("Stop at switch boundary");
+            String successor = "1".equals(properties.getProperty("log.group.files")) ? "./a.0" : "./a.1";
             storage.before = event -> {
                 if (event.operation() == Operation.WRITE && (mapped
-                        ? event.name().equals("./a.1") && event.offset() == 17
+                        ? event.name().equals(successor) && event.offset() == 17
                         : event.name().equals("ctl.0"))) {
                     throw stop;
                 }
@@ -312,6 +326,16 @@ public class TestWalCrash extends BaseTestCase {
                 assertSame(stop, e);
             }
             image = storage.crashImage(Mode.SYNCHRONOUS);
+            if (mapped) {
+                StorageContainer file = image.open(successor);
+                try {
+                    byte[] prefix = new byte[4 + Lsn.SIZE];
+                    assertEquals(prefix.length, file.read(17, prefix, 0, prefix.length));
+                    assertArrayEquals(new byte[prefix.length], prefix);
+                } finally {
+                    file.close();
+                }
+            }
         } finally {
             storage.before = event -> {};
             log.shutdown();
@@ -768,6 +792,14 @@ public class TestWalCrash extends BaseTestCase {
     }
 
     public void testAppendDuringPhysicalSwitch() throws Exception {
+        checkAppendDuringSwitch(false);
+    }
+
+    public void testAppendDuringSwitchControlForce() throws Exception {
+        checkAppendDuringSwitch(true);
+    }
+
+    private void checkAppendDuringSwitch(boolean pauseControl) throws Exception {
         CrashStorage storage = formattedLog(Mode.SYNCHRONOUS);
         LogManager log = open(storage);
         CountDownLatch switching = new CountDownLatch(1);
@@ -777,24 +809,21 @@ public class TestWalCrash extends BaseTestCase {
         try (var workers = Executors.newFixedThreadPool(2)) {
             log.flush(append(log, 1));
             Lsn second = append(log, 2);
-            // Pause resetLogFiles at the first successor header. Archive
-            // I/O can proceed independently, so track only the inserter.
+            // Pause either the first header write or the last control force.
             storage.before = event -> {
-                if (event.operation() == Operation.WRITE && event.offset() == 0
-                        && event.length() == 17 && switching.getCount() != 0) {
+                boolean stop = pauseControl
+                        ? event.operation() == Operation.FORCE && event.name().equals("ctl.1")
+                        : event.operation() == Operation.WRITE && event.name().equals("./a.1");
+                if (stop && switching.getCount() != 0) {
                     switching.countDown();
-                    try {
-                        assertTrue("Switch never released", resume.await(15, TimeUnit.SECONDS));
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        throw new AssertionError(e);
-                    }
+                    awaitRelease(resume);
                 }
             };
             var flush = workers.submit(() -> log.flush(second));
             Lsn last;
             try {
                 assertTrue("Switch never started", switching.await(5, TimeUnit.SECONDS));
+                assertEquals(1, ((LogManagerImpl) log).anchor.currentLogIndex);
                 var inserts = workers.submit(() -> {
                     long thread = Thread.currentThread().threadId();
                     append(log, 3);
@@ -828,15 +857,118 @@ public class TestWalCrash extends BaseTestCase {
         } finally {
             restarted.shutdown();
         }
-        // WAL-001 reproducer. The first record was acknowledged before
-        // the switch. No part of the successor was acknowledged.
-        if (Boolean.getBoolean("wal.test.crashProbes")) {
-            LogManager recovered = open(duringSwitch);
+        LogManager recovered = open(duringSwitch);
+        try {
+            assertEquals(new Lsn(1, 17), recovered.getDurableLsn());
+            assertArrayEquals(record(1), recovered.read(new Lsn(1, 17)).getData());
+        } finally {
+            recovered.shutdown();
+        }
+    }
+
+    public void testMirroredSwitchCrashBoundaries() throws Exception {
+        checkMirroredSwitch(Mode.SYNCHRONOUS);
+        checkMirroredSwitch(Mode.BUFFERED);
+    }
+
+    private void checkMirroredSwitch(Mode mode) throws Exception {
+        properties.setProperty("log.group.files", "2");
+        properties.setProperty("log.groups.1.path", "one");
+        properties.setProperty("log.groups.2.path", "two");
+        CrashStorage storage = formattedLog(mode);
+        LogManager log = open(storage);
+        long writer = Thread.currentThread().threadId();
+        CountDownLatch release = new CountDownLatch(1);
+        var cuts = new ArrayList<CrashStorage>();
+        var events = new ArrayList<CrashStorage.Event>();
+        Lsn first;
+        Lsn second;
+        try {
+            first = append(log, 1);
+            log.flush(first);
+            second = append(log, 2);
+            storage.before = event -> {
+                if (event.thread() != writer) {
+                    // Keep the outgoing slot FULL in the published images.
+                    awaitRelease(release);
+                } else if (event.name().endsWith(".1") || event.name().equals("ctl.0")) {
+                    events.add(event);
+                    cuts.add(storage.crashImage(mode));
+                }
+            };
+            log.flush(second);
+            cuts.add(storage.crashImage(mode));
+        } finally {
+            release.countDown();
+            log.shutdown();
+        }
+
+        // A write and a force per header, per control copy and per data copy.
+        assertEquals(12, events.size());
+        for (int i = 0; i < 4; i++) {
+            var event = events.get(i);
+            assertEquals(i < 2 ? "one/a.1" : "two/b.1", event.name());
+            assertEquals(i % 2 == 0 ? Operation.WRITE : Operation.FORCE, event.operation());
+            assertEquals(0L, event.offset());
+        }
+        for (int i = 4; i < 8; i++) {
+            assertEquals(i < 6 ? "ctl.0" : "ctl.1", events.get(i).name());
+            assertEquals(i % 2 == 0 ? Operation.WRITE : Operation.FORCE, events.get(i).operation());
+        }
+        for (int i = 0; i < cuts.size(); i++) {
+            CrashStorage image = cuts.get(i);
+            LogManager recovered = open(image);
+            CrashStorage again;
             try {
-                assertArrayEquals(record(1), recovered.read(new Lsn(1, 17)).getData());
+                // The first eight operations cannot contain a successor
+                // record. After data I/O begins a complete suffix may survive.
+                if (i <= 8) {
+                    assertEquals(mode + " cut " + i, first, recovered.getDurableLsn());
+                }
+                if (i == events.size()) {
+                    assertEquals(second, recovered.getDurableLsn());
+                }
+                if (first.equals(recovered.getMaxLsn())) {
+                    assertEquals(second, append(recovered, 2));
+                    flushOnWorker(recovered, second);
+                }
+                checkScan(recovered.getForwardScanningReader(null), first, second);
+                Lsn third = append(recovered, 3);
+                flushOnWorker(recovered, third);
+                again = image.crashImage(mode);
             } finally {
                 recovered.shutdown();
             }
+            LogManager restarted = open(again);
+            try {
+                checkScan(restarted.getBackwardScanningReader(null), new Lsn(3, 17), second, first);
+            } finally {
+                restarted.shutdown();
+            }
+        }
+    }
+
+    public void testFailedMirrorHeaderForceKeepsOldMapping() {
+        properties.setProperty("log.groups.1.path", "one");
+        properties.setProperty("log.groups.2.path", "two");
+        CrashStorage storage = formattedLog(Mode.BUFFERED);
+        LogManager log = open(storage);
+        CrashStorage image;
+        try {
+            log.flush(append(log, 1));
+            Lsn second = append(log, 2);
+            failForce(storage, log, second, "two/b.1");
+            assertEquals(1, ((LogManagerImpl) log).anchor.currentLogIndex);
+            image = storage.crashImage(Mode.BUFFERED);
+        } finally {
+            log.shutdown();
+        }
+        LogManager recovered = open(image);
+        try {
+            assertEquals(new Lsn(1, 17), recovered.getDurableLsn());
+            recovered.flush(append(recovered, 2));
+        } finally {
+            recovered.shutdown();
         }
     }
 }

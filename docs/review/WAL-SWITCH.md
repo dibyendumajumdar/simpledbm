@@ -10,9 +10,10 @@ LSN encoding, record framing or version 1 control layout is proposed.
 **Implementation status.** [WAL-002](wal.md#wal-002-resume-archiving-after-restart)
 implements restart of pending archives, specific slot ownership and
 failure notification. For multi-slot pools the writer now queues the
-outgoing job after switching. The header still follows publication of
-the control mapping. [Sealed-tail recovery](wal.md#recovery-at-a-file-boundary)
-now retains the physical link without exposing the marker. WAL-001 is next.
+outgoing job after switching. [Sealed-tail recovery](wal.md#recovery-at-a-file-boundary)
+retains the physical link without exposing the marker. [WAL-001](wal.md#wal-001-prepare-the-successor-before-publication)
+forces the successor headers before publishing the new mapping. The
+checkpoint and retention requirements below remain open under WAL-006.
 
 ## Decision
 
@@ -27,31 +28,31 @@ assign the next record `(index + 1, 17)`. It needs no slot, archive
 permit or filesystem operation. A caller can immediately read that
 record from the buffer. A caller requesting durability must wait for
 the writer. Bounded buffer capacity still limits how far inserts can
-run ahead. [The existing test](wal.md#storage-fault-tests) covers a
-pause at the successor header write.
+run ahead. [The concurrency tests](wal.md#wal-001-prepare-the-successor-before-publication)
+pause at the successor header write and at the final control force.
 
 ## Original failure modes
 
-In [LogManagerImpl](../../projects/simpledbm-rss/src/main/java/org/simpledbm/rss/impl/wal/LogManagerImpl.java),
-`logSwitch` marks the outgoing slot full and submits its archive job
-before choosing a successor. It then persists the new mapping before
-`resetLogFiles` writes the new header. A crash in that interval leaves
+In the original [LogManagerImpl](../../projects/simpledbm-rss/src/main/java/org/simpledbm/rss/impl/wal/LogManagerImpl.java),
+`logSwitch` marked the outgoing slot full and submitted its archive job
+before choosing a successor. It then persisted the new mapping before
+`resetLogFiles` wrote the new header. A crash in that interval left
 `openLogFile` expecting an index absent from the header. The WAL-001
-probe reproduces this even on synchronous storage.
+test reproduced this even on synchronous storage.
 
 Moving the header write earlier addresses only part of the problem.
 
-- The archive worker can publish the outgoing slot as unused before
-  there is a new current slot. That leaves no current slot on restart.
+- The archive worker could publish the outgoing slot as unused before
+  there was a new current slot. That left no current slot on restart.
 - `handleNextArchiveRequest_` changes the live slot to `UNUSED` before
-  forcing the control copies. A semaphore counts available slots but
-  does not identify them. With three slots, A can be current, B awaiting
+  forcing the control copies. The old semaphore counted available slots
+  without identifying them. With three slots, A could be current, B awaiting
   its release force and C durably unused. A writer holding C's permit
-  can find B first. Overwriting B could invalidate the old control image.
+  could find B first. Overwriting B could invalidate the old control image.
   WAL-002 now tracks specific reusable slots.
-- `setupBackgroundThreads` accounts for persisted full slots without
+- `setupBackgroundThreads` accounted for persisted full slots without
   recreating their jobs. With one full slot and one current slot, the
-  next switch can wait forever.
+  next switch could wait forever.
 
 ## Two-slot example
 
@@ -85,7 +86,7 @@ buffers remain. If the archive fails, wake the writer with an error.
    Wait on a condition that also observes failure and shutdown. Never
    wait while holding a lock needed by the archive worker or inserters.
 3. **Prepare.** Write each group's header using the proposed index and
-   its own group ID. Invalidate the first record length at offset 17
+   its own group ID. Clear the first record length and LSN at offset 17
    so an empty successor has an explicit empty start. Force every copy.
    Leave the live mapping untouched throughout I/O. Check index overflow
    before reservation. No successor records may be written yet.
@@ -114,9 +115,9 @@ Keep the serializer separate from the short lock protecting the live
 mapping. No path may wait for the serializer while holding the append
 or mapping lock. Capture only the needed fields, release short locks,
 perform I/O, then install the committed fields. Never replace a newer
-append position with the position in an older snapshot. The current
-anchor locking and pending checkpoint fields require review here
-([WAL-006](wal.md#risks-to-reproduce)).
+append position with the position in an older snapshot. Switch publication
+now follows this lock order. The pending checkpoint fields still require
+separate staging ([WAL-006](wal.md#risks-to-reproduce)).
 
 ## Restart rules
 
@@ -161,7 +162,7 @@ Use bounded waits and explicit events.
 | --- | --- | --- |
 | 1 | Completed in WAL-002. Recover full slots and identify durable free slots. | Restart with two slots and no free slot. Force the next switch. Pause B's release in the three-slot case and prove only C is eligible. Fail the worker and check waiters exit. |
 | 2 | Completed. Separate the restart positions and handle a sealed tail. | Crash with only the marker durable, then with an empty mapped successor. Check the next LSN, reverse traversal and repeated restart. Inject a read failure in required history. |
-| 3 | Prepare before publication and defer archive submission (WAL-001). | Run the existing interrupted-header probe unconditionally. Interrupt each group write and force, each control copy, publication before enqueue and the first successor force. Repeat with synchronous and buffered storage. |
+| 3 | Completed in WAL-001. Prepare before publication and defer archive submission. | The interrupted-header test runs unconditionally. Capture each group write and force, each control copy and the first successor force. Repeat with synchronous and buffered storage. |
 | 4 | Check interactions with checkpoint and retention. | Switch between checkpoint begin and end, stall the end force, and run the cleaner. The previous checkpoint and its recovery range must remain available. |
 
 ### Compatibility questions
@@ -169,8 +170,8 @@ Use bounded waits and explicit events.
 The default two-slot pool can use this protocol. A one-slot pool cannot
 reserve a distinct successor. WAL-002 preserves its archive-first handoff.
 After the release is durable, the archive alone owns the sealed file.
-Restart must find its end marker before continuing. Keep that intermediate
-state recoverable when changing header publication in WAL-001.
+Restart must find its end marker before continuing. The one-slot tests
+exercise this intermediate state and a newly published empty successor.
 
 The storage interface also needs an explicit contract for persistence of
 new archive names. The test model assumes persistent names. A file force
