@@ -43,6 +43,7 @@ import org.simpledbm.junit.BaseTestCase;
 import org.simpledbm.rss.api.st.StorageContainer;
 import org.simpledbm.rss.api.wal.LogException;
 import org.simpledbm.rss.api.wal.LogManager;
+import org.simpledbm.rss.api.wal.LogReader;
 import org.simpledbm.rss.api.wal.Lsn;
 import org.simpledbm.rss.impl.wal.CrashStorage.Mode;
 import org.simpledbm.rss.impl.wal.CrashStorage.Operation;
@@ -269,6 +270,278 @@ public class TestWalCrash extends BaseTestCase {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException(e);
+        }
+    }
+
+    public void testSealedFileWithoutSuccessor() throws Exception {
+        checkSealedTail(false, false);
+    }
+
+    public void testSealedFileWithEmptySuccessor() throws Exception {
+        checkSealedTail(true, false);
+    }
+
+    public void testLegacyControlPointsAtMarker() throws Exception {
+        checkSealedTail(false, true);
+    }
+
+    private void checkSealedTail(boolean mapped, boolean legacy) throws Exception {
+        CrashStorage storage = formattedLog(Mode.SYNCHRONOUS);
+        LogManager log = open(storage);
+        CrashStorage image;
+        Lsn first;
+        Lsn second;
+        try {
+            first = append(log, 1);
+            log.flush(first);
+            second = append(log, 2);
+            // Stop before the switch control write, or after publication
+            // and header initialization but before the first data write.
+            RuntimeException stop = new IllegalStateException("Stop at switch boundary");
+            storage.before = event -> {
+                if (event.operation() == Operation.WRITE && (mapped
+                        ? event.name().equals("./a.1") && event.offset() == 17
+                        : event.name().equals("ctl.0"))) {
+                    throw stop;
+                }
+            };
+            try {
+                log.flush(second);
+                fail("Did not reach the requested switch boundary");
+            } catch (RuntimeException e) {
+                assertSame(stop, e);
+            }
+            image = storage.crashImage(Mode.SYNCHRONOUS);
+        } finally {
+            storage.before = event -> {};
+            log.shutdown();
+        }
+
+        for (int pass = 0; pass < 2; pass++) {
+            LogManager recovered = open(image);
+            try {
+                assertEquals(first, recovered.getMaxLsn());
+                assertEquals(first, recovered.getDurableLsn());
+                checkScan(recovered.getForwardScanningReader(null), first);
+                checkScan(recovered.getBackwardScanningReader(null), first);
+                Lsn marker = new Lsn(1, 17 + 1300 + 28);
+                if (pass == 0 && legacy) {
+                    // Older startup scans persisted the last physical LSN.
+                    ((LogManagerImpl) recovered).anchor.durableLsn = marker;
+                    recovered.setCheckpointLsn(new Lsn(), new Lsn());
+                    recovered.flush();
+                }
+                if (pass == 1) {
+                    assertEquals(second, append(recovered, 2));
+                    // Skipping a marker in a scan alone would not detect
+                    // a broken physical link across the file boundary.
+                    assertEquals(marker, ((LogManagerImpl.LogRecordImpl) recovered.read(second)).prevLsn);
+                    flushOnWorker(recovered, second);
+                }
+                image = image.crashImage(Mode.SYNCHRONOUS);
+            } finally {
+                recovered.shutdown();
+            }
+        }
+        LogManager restarted = open(image);
+        try {
+            assertEquals(second, restarted.getDurableLsn());
+            checkScan(restarted.getForwardScanningReader(null), first, second);
+            checkScan(restarted.getBackwardScanningReader(null), second, first);
+        } finally {
+            restarted.shutdown();
+        }
+    }
+
+    private static void checkScan(LogReader reader, Lsn... expected) {
+        try {
+            for (Lsn position : expected) {
+                var rec = reader.getNext();
+                assertEquals(position, rec.getLsn());
+                assertArrayEquals(record(position.getIndex()), rec.getData());
+            }
+            assertNull(reader.getNext());
+        } finally {
+            reader.close();
+        }
+    }
+
+    public void testRecoveryReadFailureDoesNotRewriteControls() {
+        CrashStorage storage = formattedLog(Mode.BUFFERED);
+        LogManager log = open(storage);
+        CrashStorage image;
+        Lsn first;
+        try {
+            first = append(log, 1);
+            log.flush(first);
+            image = storage.crashImage(Mode.BUFFERED);
+        } finally {
+            log.shutdown();
+        }
+        RuntimeException failure = new IllegalStateException("Injected read failure");
+        image.before = event -> {
+            if (event.operation() == Operation.READ && event.name().equals("./a.0")
+                    && event.offset() == first.getOffset()) {
+                throw failure;
+            }
+        };
+        try {
+            open(image).shutdown();
+            fail("Treated a read failure as end of log");
+        } catch (RuntimeException e) {
+            assertSame(failure, e);
+        }
+        for (var event : image.history()) {
+            assertEquals(Operation.READ, event.operation());
+        }
+        image.before = event -> {};
+        LogManager recovered = open(image);
+        try {
+            assertEquals(first, recovered.getDurableLsn());
+        } finally {
+            recovered.shutdown();
+        }
+    }
+
+    public void testBadChecksumBeyondControlPositionStopsRestart() {
+        CrashStorage storage = formattedLog(Mode.BUFFERED);
+        LogManager log = open(storage);
+        CrashStorage image;
+        try {
+            log.flush(append(log, 1));
+            image = storage.crashImage(Mode.BUFFERED);
+        } finally {
+            log.shutdown();
+        }
+        StorageContainer file = image.open("./a.0");
+        try {
+            // Change payload, leaving record identity and checksum intact.
+            file.write(17 + 4 + 2 * Lsn.SIZE, new byte[] {9}, 0, 1);
+            file.flush();
+        } finally {
+            file.close();
+        }
+        int before = image.history().size();
+        try {
+            open(image).shutdown();
+            fail("A damaged record was mistaken for an empty tail");
+        } catch (LogException expected) {
+            assertTrue(expected.getMessage().contains("ERW00021"));
+        }
+        var events = image.history();
+        for (var event : events.subList(before, events.size())) {
+            assertEquals(Operation.READ, event.operation());
+        }
+    }
+
+    public void testSmallerBufferReadsExistingRecords() {
+        CrashStorage storage = formattedLog(Mode.BUFFERED);
+        LogManager log = open(storage);
+        CrashStorage image;
+        Lsn first;
+        Lsn second;
+        try {
+            first = append(log, 1);
+            second = append(log, 2);
+            log.flush(second);
+            image = storage.crashImage(Mode.BUFFERED);
+        } finally {
+            log.shutdown();
+        }
+        properties.setProperty("log.buffer.size", "512");
+        LogManager restarted = open(image);
+        try {
+            assertEquals(second, restarted.getMaxLsn());
+            checkScan(restarted.getForwardScanningReader(null), first, second);
+            checkScan(restarted.getBackwardScanningReader(null), second, first);
+        } finally {
+            restarted.shutdown();
+        }
+    }
+
+    public void testFileAllocationIndependentOfBufferSize() {
+        properties.setProperty("log.buffer.size", "512");
+        properties.setProperty("log.file.size", "2048");
+        CrashStorage storage = new CrashStorage(Mode.BUFFERED);
+        new LogFactoryImpl(platform, storage, properties).createLog();
+        LogManager log = open(storage);
+        CrashStorage image;
+        Lsn position;
+        try {
+            // The next header starts just before the old 512-byte boundary.
+            position = log.insert(new byte[460], 460);
+            log.flush(position);
+            image = storage.crashImage(Mode.BUFFERED);
+        } finally {
+            log.shutdown();
+        }
+        LogManager restarted = open(image);
+        try {
+            assertEquals(position, restarted.getDurableLsn());
+            assertEquals(new Lsn(1, 505), restarted.insert(new byte[] {1}, 1));
+        } finally {
+            restarted.shutdown();
+        }
+        // Recreate the old 512-byte allocation with seven bytes of padding.
+        CrashStorage legacy = storage.crashImage(Mode.BUFFERED);
+        byte[] original = new byte[2048];
+        StorageContainer file = legacy.open("./a.0");
+        assertEquals(2048, file.read(0, original, 0, original.length));
+        file.close();
+        file = legacy.create("./a.0");
+        file.write(0, original, 0, 512);
+        file.flush();
+        file.close();
+        restarted = open(legacy);
+        try {
+            assertEquals(position, restarted.getMaxLsn());
+            assertEquals(new Lsn(1, 505), restarted.insert(new byte[] {1}, 1));
+        } finally {
+            restarted.shutdown();
+        }
+    }
+
+    public void testInvalidInsertCannotSealFile() {
+        LogManager log = open(formattedLog(Mode.BUFFERED));
+        try {
+            Lsn first = append(log, 1);
+            for (int length : new int[] {0, -1, 1300, Integer.MAX_VALUE}) {
+                try {
+                    log.insert(new byte[1], length);
+                    fail("Accepted invalid payload length " + length);
+                } catch (LogException expected) {
+                    assertEquals(first, log.getMaxLsn());
+                }
+            }
+            assertEquals(new Lsn(1, 17 + 1300 + 28), log.insert(new byte[] {1}, 1));
+        } finally {
+            log.shutdown();
+        }
+    }
+
+    public void testShorterRecordInReusedSlot() {
+        properties.setProperty("log.group.files", "2");
+        CrashStorage storage = formattedLog(Mode.BUFFERED);
+        LogManager log = open(storage);
+        CrashStorage image;
+        Lsn third;
+        try {
+            log.flush(append(log, 1));
+            log.flush(append(log, 2));
+            // Force a switch, leaving bytes from file 1 after file 3's tail.
+            third = log.insert(new byte[800], 800);
+            assertEquals(new Lsn(3, 17), third);
+            log.flush(third);
+            image = storage.crashImage(Mode.BUFFERED);
+        } finally {
+            log.shutdown();
+        }
+        LogManager restarted = open(image);
+        try {
+            assertEquals(third, restarted.getDurableLsn());
+            assertEquals(new Lsn(3, 17 + 800 + 28), restarted.insert(new byte[] {1}, 1));
+        } finally {
+            restarted.shutdown();
         }
     }
 

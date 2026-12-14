@@ -11,7 +11,8 @@ LSN encoding, record framing or version 1 control layout is proposed.
 implements restart of pending archives, specific slot ownership and
 failure notification. For multi-slot pools the writer now queues the
 outgoing job after switching. The header still follows publication of
-the control mapping. The next step is sealed-tail recovery.
+the control mapping. [Sealed-tail recovery](wal.md#recovery-at-a-file-boundary)
+now retains the physical link without exposing the marker. WAL-001 is next.
 
 ## Decision
 
@@ -136,10 +137,10 @@ anchor locking and pending checkpoint fields require review here
   The next flush performs the switch. With a mapped successor, continue
   scanning it. An empty successor has the same predecessor requirement.
   Test a second restart before and after the first new append.
-- Today `scanToEof` can expose the marker as the last record and treats
-  arbitrary read failures as EOF. Separate the predecessor from
-  `maxLsn` and distinguish an expected empty tail from a failed read.
-  Do not persist a shortened log on an I/O error (WAL-004).
+- `scanToEof` now tracks the physical predecessor separately from
+  `maxLsn`. It propagates failed reads before rewriting controls
+  (WAL-004). The version 1 format still leaves some ambiguity between
+  stale bytes in a reused slot and damage beyond the recorded prefix.
 - Rebuild the free list from unused slots. Requeue every full slot in
   increasing logical index starting at `archivedLogIndex + 1` before
   admitting new switches. Reject gaps. Never infer archive completion
@@ -159,7 +160,7 @@ Use bounded waits and explicit events.
 | Order | Change | Decisive test |
 | --- | --- | --- |
 | 1 | Completed in WAL-002. Recover full slots and identify durable free slots. | Restart with two slots and no free slot. Force the next switch. Pause B's release in the three-slot case and prove only C is eligible. Fail the worker and check waiters exit. |
-| 2 | Separate the restart positions and handle a sealed tail. | Crash with only the marker durable, then with an empty mapped successor. Check the next LSN, reverse traversal and repeated restart. Inject a read failure in required history. |
+| 2 | Completed. Separate the restart positions and handle a sealed tail. | Crash with only the marker durable, then with an empty mapped successor. Check the next LSN, reverse traversal and repeated restart. Inject a read failure in required history. |
 | 3 | Prepare before publication and defer archive submission (WAL-001). | Run the existing interrupted-header probe unconditionally. Interrupt each group write and force, each control copy, publication before enqueue and the first successor force. Repeat with synchronous and buffered storage. |
 | 4 | Check interactions with checkpoint and retention. | Switch between checkpoint begin and end, stall the end force, and run the cleaner. The previous checkpoint and its recovery range must remain available. |
 

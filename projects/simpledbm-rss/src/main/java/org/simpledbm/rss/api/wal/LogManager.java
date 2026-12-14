@@ -88,7 +88,10 @@ public interface LogManager {
      * wants to ensure this, the {@link #flush(Lsn)} method should be called.
      * 
      * @param data Data for the log record, will be copied.
-     * @param length Length of the data
+     * @param length Positive number of bytes to copy from the start of
+     *               data. Zero is reserved for internal file end markers.
+     * @throws LogException if the payload is empty, outside the supplied
+     *                      array or too large for one record
      * @return Lsn assigned to the new log record
      */
     Lsn insert(byte[] data, int length);

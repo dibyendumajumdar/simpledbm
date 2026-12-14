@@ -324,6 +324,10 @@ public final class LogManagerImpl implements LogManager {
      */
     LogAnchor anchor;
 
+    // Protected by anchorLock. Unlike maxLsn this may be a file marker.
+    // Reconstructed during restart, never serialized as a separate field.
+    private Lsn physicalPredecessor;
+
     /**
      * Handles to open log files.
      */
@@ -512,7 +516,7 @@ public final class LogManagerImpl implements LogManager {
 
     // Write Ahead Log Manager messages
     static Message m_EW0001 = new Message('R', 'W', MessageType.ERROR, 1,
-            "Log record is {0} bytes whereas maximum allowed log record size is {0}");
+            "Log record is {0} bytes whereas maximum allowed log record size is {1}");
     static Message m_EW0002 = new Message('R', 'W', MessageType.ERROR, 2,
             "Unexpected error ocurred while attempting to insert a log record");
     static Message m_EW0003 = new Message('R', 'W', MessageType.ERROR, 3,
@@ -591,17 +595,24 @@ public final class LogManagerImpl implements LogManager {
     static Message m_EW0037 = new Message('R', 'W', MessageType.ERROR, 37,
             "Inconsistent online log slots or archive sequence");
 
+    static Message m_EW0038 = new Message('R', 'W', MessageType.ERROR, 38,
+            "A log record must contain a nonempty prefix of the supplied data");
+
     /* (non-Javadoc)
      * @see org.simpledbm.rss.api.wal.LogManager#insert(byte[], int)
      */
     public final Lsn insert(byte[] data, int length) {
         assertIsOpen();
-        int reclen = calculateLogRecordSize(length);
-        if (reclen > getMaxLogRecSize()) {
-            exceptionHandler.errorThrow(getClass(), "insert",
-                    new LogException(new MessageInstance(m_EW0001, reclen,
-                            getMaxLogRecSize())));
+        // Validate before an invalid append can emit a file marker.
+        if (data == null || length <= 0 || length > data.length) {
+            throw new LogException(new MessageInstance(m_EW0038));
         }
+        if (length > getMaxLogRecSize() - LOGREC_HEADER_SIZE) {
+            exceptionHandler.errorThrow(getClass(), "insert",
+                    new LogException(new MessageInstance(m_EW0001,
+                            (long) length + LOGREC_HEADER_SIZE, getMaxLogRecSize())));
+        }
+        int reclen = calculateLogRecordSize(length);
         bufferLock.lock();
         /*
          * Following code has the problem that if we run out of
@@ -642,12 +653,13 @@ public final class LogManagerImpl implements LogManager {
                     // Add EOF record
                     // System.err.println("ADDING EOF AT " + anchor.currentLsn);
                     addToBuffer(anchor.currentLsn, new byte[1], 0,
-                            anchor.maxLsn);
-                    anchor.maxLsn = anchor.currentLsn;
+                            physicalPredecessor);
+                    physicalPredecessor = anchor.currentLsn;
                     anchor.currentLsn = advanceToNextFile(anchor.currentLsn);
                     nextLsn = advanceToNextRecord(anchor.currentLsn, reclen);
                 }
-                addToBuffer(anchor.currentLsn, data, length, anchor.maxLsn);
+                addToBuffer(anchor.currentLsn, data, length, physicalPredecessor);
+                physicalPredecessor = anchor.currentLsn;
                 anchor.maxLsn = anchor.currentLsn;
                 anchor.currentLsn = nextLsn;
                 return anchor.maxLsn;
@@ -1239,7 +1251,7 @@ public final class LogManagerImpl implements LogManager {
 
         StorageContainer file = null;
         int buflen = 8192;
-        int len = logBufferSize;
+        int len = anchor.logFileSize;
         if (len < buflen) {
             buflen = len;
         }
@@ -1923,30 +1935,50 @@ public final class LogManagerImpl implements LogManager {
         return doRead(lsn);
     }
 
-    private byte[] readLogRecordData(StorageContainer container, Lsn lsn) {
-        long position = lsn.getOffset();
-        byte[] lbytes = new byte[Integer.SIZE / Byte.SIZE];
-        int n = container.read(position, lbytes, 0, lbytes.length);
-        if (n != lbytes.length) {
-            //            exceptionHandler.errorThrow(getClass(), "doRead",
-            //            	new LogException(mcat.getMessage("EW0023", lsn)));
+    private byte[] readLogRecordData(StorageContainer container, Lsn lsn,
+            boolean probeTail) {
+        // Check identity before trusting the length. A reused slot can
+        // contain arbitrary fragments of the previous file past its tail.
+        byte[] header = new byte[TypeSize.INTEGER + Lsn.SIZE];
+        int n = container.read(lsn.getOffset(), header, 0, header.length);
+        if (probeTail && n < header.length && lsn.getOffset() > FIRST_LSN.getOffset()) {
+            // Older files were allocated to the buffer size. A record can
+            // end at physical EOF or leave a few padding bytes. Confirm EOF
+            // before treating a short read of zeros as padding.
+            if (n == -1) {
+                return null;
+            }
+            if (n > 0 && Arrays.equals(header, new byte[header.length])
+                    && container.read((long) lsn.getOffset() + n, header, n, 1) == -1) {
+                return null;
+            }
+        }
+        if (n != header.length) {
             throw new LogException(new MessageInstance(m_EW0023, lsn));
         }
-        position += lbytes.length;
-        ByteBuffer bb = ByteBuffer.wrap(lbytes);
+        ByteBuffer bb = ByteBuffer.wrap(header);
         int length = bb.getInt();
-        if (length < LOGREC_HEADER_SIZE || length > this.getMaxLogRecSize()) {
-            //            exceptionHandler.errorThrow(getClass(), "doRead",
-            //            	new LogException(mcat.getMessage("EW0024", lsn, length)));
+        int index = bb.getInt();
+        int offset = bb.getInt();
+        if (probeTail && length == 0 && index == 0 && offset == 0) {
+            return null;
+        }
+        if (index != lsn.getIndex() || offset != lsn.getOffset()) {
+            if (probeTail && anchor.archivedLogIndex > 0 && index != lsn.getIndex()) {
+                return null; // Unwritten suffix of a potentially reused slot.
+            }
+            throw new LogException(new MessageInstance(m_EW0021, lsn));
+        }
+        // The file defines the read limit, even when the current append
+        // buffer is smaller than the one used to write this record.
+        int limit = length == EOF_LOGREC_SIZE ? anchor.logFileSize : getEofPos();
+        if (length < LOGREC_HEADER_SIZE || length > limit - lsn.getOffset()) {
             throw new LogException(new MessageInstance(m_EW0024, lsn, length));
         }
-        byte[] bytes = new byte[length];
-        System.arraycopy(lbytes, 0, bytes, 0, lbytes.length);
-        n = container.read(position, bytes, lbytes.length, bytes.length
-                - lbytes.length);
-        if (n != (bytes.length - lbytes.length)) {
-            //            exceptionHandler.errorThrow(getClass(), "doRead",
-            //            	new LogException(mcat.getMessage("EW0025", lsn)));
+        byte[] bytes = Arrays.copyOf(header, length);
+        n = container.read((long) lsn.getOffset() + header.length, bytes,
+                header.length, length - header.length);
+        if (n != length - header.length) {
             throw new LogException(new MessageInstance(m_EW0025, lsn));
         }
         return bytes;
@@ -2049,7 +2081,7 @@ public final class LogManagerImpl implements LogManager {
                      */
                     container = storageFactory.open(name);
                 }
-                byte[] bytes = readLogRecordData(container, lsn);
+                byte[] bytes = readLogRecordData(container, lsn, false);
                 ByteBuffer bb = ByteBuffer.wrap(bytes);
                 return doRead(lsn, bb);
             } finally {
@@ -2077,7 +2109,7 @@ public final class LogManagerImpl implements LogManager {
         Lsn lsn = new Lsn(logIndex, FIRST_LSN.getOffset());
         try {
             while (true) {
-                byte[] bytes = readLogRecordData(container, lsn);
+                byte[] bytes = readLogRecordData(container, lsn, false);
                 ByteBuffer bb = ByteBuffer.wrap(bytes);
                 LogRecordImpl logrec = doRead(lsn, bb);
                 if (logrec.getDataLength() == 0) {
@@ -2099,50 +2131,55 @@ public final class LogManagerImpl implements LogManager {
      * 
      */
     private void scanToEof() {
-        Lsn scanLsn, durableLsn, currentLsn;
-
-        durableLsn = anchor.durableLsn;
-        currentLsn = anchor.durableCurrentLsn;
-        scanLsn = durableLsn;
-
-        if (scanLsn.isNull()) {
-            scanLsn = FIRST_LSN;
-        }
-
+        Lsn lastData = anchor.durableLsn;
+        Lsn next = lastData.isNull() ? FIRST_LSN : lastData;
+        Lsn previous = new Lsn();
         boolean sealedCurrent = false;
-        LogRecord logrec;
         for (;;) {
-            try {
-                logrec = read(scanLsn);
-            } catch (Exception e) {
-                /*
-                 * We assume that an error indicates that we have gone past the
-                 * end of log.
-                 */
-                break;
-            }
-            if (logrec == null) {
-                break;
-            }
-            durableLsn = scanLsn;
-            if (logrec.getDataLength() == 0) {
-                sealedCurrent = scanLsn.getIndex() == anchor.currentLogIndex;
-                scanLsn = advanceToNextFile(scanLsn);
+            LogRecordImpl record;
+            // Only the unwritten part of the active file can end normally.
+            // The recorded durable record and prior files must be readable.
+            if (next.getIndex() == anchor.currentLogIndex
+                    && anchor.fileStatus[anchor.currentLogFile] == LOG_FILE_CURRENT
+                    && next.compareTo(anchor.durableLsn) > 0
+                    && next.compareTo(anchor.durableCurrentLsn) >= 0) {
+                byte[] bytes = readLogRecordData(files[0][anchor.currentLogFile], next, true);
+                if (bytes == null) {
+                    break;
+                }
+                record = doRead(next, ByteBuffer.wrap(bytes));
             } else {
-                scanLsn = advanceToNextRecord(scanLsn,
-                        calculateLogRecordSize(logrec.getDataLength()));
+                record = read(next);
             }
-            currentLsn = scanLsn;
+            previous = next;
+            if (record.getDataLength() == 0) {
+                // Older controls can point directly at the marker.
+                if (next.equals(anchor.durableLsn)) {
+                    lastData = record.prevLsn;
+                    if (lastData.getIndex() != next.getIndex() || !lastData.lessThan(next)
+                            || !advanceToNextRecord(lastData, read(lastData).getLength()).equals(next)) {
+                        throw new LogException(new MessageInstance(m_EW0021, next));
+                    }
+                }
+                sealedCurrent = next.getIndex() == anchor.currentLogIndex;
+                next = advanceToNextFile(next);
+                if (sealedCurrent) {
+                    // No successor mapping yet. The next flush switches.
+                    break;
+                }
+            } else {
+                lastData = next;
+                next = advanceToNextRecord(next, record.getLength());
+            }
         }
-        // A one-slot or legacy archive-first switch can leave no CURRENT
-        // slot. Only resume that handoff if the outgoing marker was read.
         if (anchor.fileStatus[anchor.currentLogFile] != LOG_FILE_CURRENT && !sealedCurrent) {
             throw new LogException(new MessageInstance(m_EW0037));
         }
-        anchor.durableLsn = durableLsn;
-        anchor.currentLsn = currentLsn;
-        anchor.durableCurrentLsn = currentLsn;
-        anchor.maxLsn = durableLsn;
+        physicalPredecessor = previous;
+        anchor.durableLsn = lastData;
+        anchor.maxLsn = lastData;
+        anchor.currentLsn = next;
+        anchor.durableCurrentLsn = next;
         writeLogAnchor();
     }
 

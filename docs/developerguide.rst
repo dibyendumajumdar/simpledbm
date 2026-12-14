@@ -882,6 +882,11 @@ following example:
             log.close();
     }
 
+The length must be positive and no greater than the supplied array
+length. Zero is reserved for internal end-of-file markers. A new record
+must fit in one log buffer and one file. Changing the buffer size on
+restart does not limit the size of records that can be read from disk.
+
 Each new log record is assigned a unique sequence number known as
 the Log Sequence Number (LSN). This can be used later on to retrieve
 the log record.
@@ -919,6 +924,12 @@ Manager allows both forward and backward scans of the Log. A
 starting LSN can be specified; if this is not specified then the
 scanning will begin from the first or last record, depending upon
 whether it is a forward or backward scan.
+
+Scans skip internal file markers. If the log ends at a marker after a
+crash, both ``getMaxLsn()`` and ``getDurableLsn()`` initially report the
+last data record. The next insert starts in the next logical file.
+If the Log Manager encounters a storage error during the startup scan,
+startup fails without rewriting the control files.
 
 Shown below is an example of directly accessing a log record by its
 LSN:

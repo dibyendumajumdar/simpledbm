@@ -76,19 +76,19 @@ also makes flush progress depend on the archive worker when the pool fills.
 
 ## Risks to reproduce
 
-[Storage fault tests](#storage-fault-tests) reproduced WAL-001, WAL-002
-and WAL-003. WAL-001 remains open. The remaining scenarios are inspection
-findings pending dedicated tests.
+[Storage fault tests](#storage-fault-tests) reproduced WAL-001, WAL-002,
+WAL-003 and WAL-004. WAL-001 remains open. The table distinguishes
+implemented fixes from scenarios still to investigate.
 
 | ID | Priority | Evidence and proposed test |
 | --- | --- | --- |
 | WAL-001 | High | `logSwitch` calls `updateLogAnchors` before `resetLogFiles`. Stop between the two. Check whether `openLogFile` rejects the old header and prevents restart. Repeat between header writes in mirrored groups. |
 | WAL-002 | Fixed | [Resume archiving after restart](#wal-002-resume-archiving-after-restart). Reconstruct the contiguous backlog, track reusable slots individually and wake writers on archive failure. |
 | WAL-003 | Fixed | [Force data and control files](#wal-003-force-data-and-control-files). Buffered storage lost acknowledged records and could lose the initial control files. |
-| WAL-004 | High | `scanToEof` treats every exception from `read` as end of log and writes the resulting anchor. Inject a read failure in a known durable record. Distinguish that error from an incomplete final append and verify that recovery does not silently shorten the log. |
+| WAL-004 | Read failure fixed | [Recovery at a file boundary](#recovery-at-a-file-boundary). Failed reads now stop startup before any control rewrite. Some damage beyond the persisted prefix remains ambiguous in version 1. |
 | WAL-005 | High | With `log.disableFlushRequests=true` and a clean anchor, dirty-page eviction can bypass the requested WAL force. Use a storage double to check whether a data page can reach persistent storage before its log record. |
 | WAL-006 | High | The transaction manager calls `setCheckpointLsn(begin, lowWaterMark)` before `flush(end)`. This updates the live anchor seen by the cleaner. A switch can also persist the anchor. Force rollover between begin and end, pause before forcing the end and run cleanup. Crash after the anchor write. Verify that restart can still select a complete checkpoint and read all required older records. |
-| WAL-007 | High | Zero-length payloads are encoded as file end markers. The disk reader also checks record length against the current buffer size. Append an empty payload followed by a normal record, then separately reopen a valid log with smaller buffers. Check both scan directions and ensure a configuration mismatch cannot silently shorten history. |
+| WAL-007 | Fixed | [Record framing](#recovery-at-a-file-boundary). Reject empty payloads and invalid ranges before insertion. Read existing records independently of the append buffer size. |
 | WAL-008 | High | FSM header, map and raw page format handlers call `pageFactory.store` directly. Trace normal creation and extension separately from restart. Check that the associated log record is durable before a page can persist, or demonstrate why an interrupted format is safe. |
 | WAL-009 | Medium | `LogFactoryImpl.LogMgrParms.setDefaults` supplies 60,000 to a scheduler using seconds, while the stored anchor field is 6. The factory also computes the default buffer count before parsing the group file count. Capture scheduler arguments and pool occupancy with defaults and overrides. Decide intended defaults before changing behaviour. |
 
@@ -198,9 +198,57 @@ test skipped that check internally. The optional interrupted-header
 probe reproduced only WAL-001.
 
 The control mapping still precedes the successor header (WAL-001).
-The scanner can still expose a trailing marker as the last LSN. The
-condition handles reported worker failures. It cannot interrupt a
-storage call that never returns.
+The condition handles reported worker failures. It cannot interrupt
+a storage call that never returns.
+
+## Recovery at a file boundary
+
+On `78f07ac2`, both an unmapped successor and an empty mapped successor
+made restart return the internal marker at `(1, 1345)` as the last record.
+An injected read error also allowed startup to succeed with a shorter
+history. The three regression tests failed before the fix.
+
+For a 1,300-byte record in a 2,048-byte file the positions after restart
+are now as follows.
+
+| Position | Example | Purpose |
+| --- | --- | --- |
+| Last data record | `(1, 17)` | Public maximum and durable LSN at restart. |
+| Physical predecessor | `(1, 1345)` | Link from the next append to the end marker, which links back to the data record. |
+| Next append | `(2, 17)` | First record after the successor header. The writer switches on flush if file 2 is unmapped. |
+
+The physical predecessor is a value reconstructed during startup. It
+requires no on-disk field or reference to a live buffer. Older control
+copies that name a marker are handled by checking its predecessor.
+The scanner stops immediately after a marker in the last mapped file.
+If the successor is mapped it continues there. Tests restart twice,
+append again, check the physical link, force, restart and scan both ways.
+
+Only the active file beyond the recorded prefix can end in empty space.
+An all-zero prefix, physical EOF after a record or confirmed short zero
+padding can terminate the scan. After slot reuse a shorter logical file
+can also leave arbitrary old bytes. A different logical index there is
+treated as stale. Version 1 cannot always distinguish that case from a
+damaged index beyond the saved durable position. A matching record with
+a bad checksum, a required but missing record or a storage exception
+stops startup before it rewrites controls. A damaged final record with
+a matching identity therefore requires investigation even when its
+append may have been unacknowledged.
+
+Zero data bytes denote an internal marker. Validate the supplied prefix
+before changing positions, including when a bad length would cause a
+switch. Limit disk reads by the remaining file space and reserve room
+for a marker. Only new appends must fit the current buffer. Allocate new
+files to the configured file size. An older 512-byte allocation for a
+2,048-byte file can leave seven padding bytes at offset 505. Tests cover
+that exact case, reopening with smaller buffers and stale bytes after
+reuse of a two-slot log.
+
+On 14 December 2026 all 24 regular crash tests passed 60 consecutive
+runs with assertions enabled. The JDK 25 Maven build passed 9 common
+and 273 RSS tests. Windows denied symbolic link creation, so the storage
+test skipped that check internally. Only WAL-001 failed with the extra
+interrupted-header probe enabled.
 
 ## WAL-003 Force data and control files
 
