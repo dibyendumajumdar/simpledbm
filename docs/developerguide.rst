@@ -910,6 +910,12 @@ It also flushes each control file whenever it updates that copy.
 The storage configuration must honour these requests. In particular,
 combining ``rw`` with ``noforce`` can lose acknowledged records on a crash.
 
+The writer uses the ordered index in each log buffer to resume at the
+first record at or beyond the physical write cursor. The cursor advances
+past a forced end-of-file marker even though the durable LSN still refers
+to the last user record. This lets a retry resume in the next file
+without rewriting the previous file or skipping the first new record.
+
 Example:
 
 ::

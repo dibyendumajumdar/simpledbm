@@ -92,7 +92,7 @@ implemented fixes from scenarios still to investigate.
 | WAL-007 | Fixed | [Record framing](#recovery-at-a-file-boundary). Reject empty payloads and invalid ranges before insertion. Read existing records independently of the append buffer size. |
 | WAL-008 | High | FSM header, map and raw page format handlers call `pageFactory.store` directly. Trace normal creation and extension separately from restart. Check that the associated log record is durable before a page can persist, or demonstrate why an interrupted format is safe. |
 | WAL-009 | Medium | `LogFactoryImpl.LogMgrParms.setDefaults` supplies 60,000 to a scheduler using seconds, while the stored anchor field is 6. The factory also computes the default buffer count before parsing the group file count. Capture scheduler arguments and pool occupancy with defaults and overrides. Decide intended defaults before changing behaviour. |
-| WAL-010 | Performance | [Repeated buffer scans](#wal-010-repeated-buffer-scans). Measure the cost of visiting already durable records on each flush. |
+| WAL-010 | Fixed | [Repeated buffer scans](#wal-010-repeated-buffer-scans). Resume at the physical cursor in each buffer's ordered map. |
 
 ## First-pass tests
 
@@ -192,7 +192,7 @@ The storage layer must honour the force. Buffered storage with
 ## WAL-010 Repeated buffer scans
 
 The concurrent B-tree tests use a 5 MiB buffer and previously suppressed
-transaction flushes. With WAL-005, each targeted flush walks the oldest
+transaction flushes. At `764737e9` each targeted flush walked the oldest
 buffer's ordered map from the beginning, skipping records below
 `durableCurrentLsn` while holding the buffer and anchor locks. Flushing
 after every insert visits n(n+1)/2 entries as a single buffer fills.
@@ -218,9 +218,62 @@ runs per method was as follows.
 | 50,000 | 25,011 ms | 10.0 ms |
 
 This measures insertion and traversal alone, with the Maven suite running
-concurrently. Benchmark the actual WAL with identical force settings
-before changing the loop. Include small buffers, already durable targets,
-markers, retries after partial progress and a queued successor buffer.
+concurrently.
+
+### File-backed benchmark
+
+[WalFlushBenchmark](../../projects/simpledbm-rss/src/test/java/org/simpledbm/rss/impl/wal/WalFlushBenchmark.java)
+times 20,000 successive insert and flush calls on a fresh WAL per trial.
+Each 72-byte payload occupies 100 bytes in a 5 MiB file, keeping switches
+out of the measurement. Both versions used `rws` and `force.true` on the
+same Windows filesystem, JDK 25.0.1, assertions and two active processors.
+Run the benchmark's `main` on the RSS test classpath with
+`-ea -XX:ActiveProcessorCount=2`. Use the same benchmark source on both
+revisions. The harness warms up with 2,000 records and alternates the two
+buffer sizes for three trials each. No Maven suite ran during these trials.
+
+| Buffer | Full scan, median (range) | Start at cursor, median (range) |
+| --- | ---: | ---: |
+| 16 KiB | 9.656 s (9.354–9.879) | 9.624 s (9.438–9.650) |
+| 5 MiB | 19.349 s (18.616–19.519) | 9.662 s (9.581–9.758) |
+
+The large-buffer median fell by 50%. The small-buffer difference was
+within run-to-run variation. The storage and transaction protocols are
+unchanged.
+
+### Cursor and retry rules
+
+The existing ordered map provides an inclusive lower bound. Seeking
+to `durableCurrentLsn` costs O(log n) before visiting the new records.
+The cursor is the next physical byte after the forced prefix. An exact
+match is the first record to write. After a forced end marker the next
+key may be in the successor file. A fully forced older buffer yields an
+empty view and remains eligible for release. The flush still checks the
+requested upper bound and publishes any eligible checkpoint.
+
+The view stays inside the buffer and anchor locks. A native port can
+use a lower-bound search or a buffer offset with the same semantics.
+Advance the cursor only after all required forces succeed. Keep the
+buffer alive until its writes complete.
+
+`testFlushResumesAtCursorAcrossBuffers` verifies the write offsets and
+forces with a queued second buffer and a repeated older target. Existing
+tests cover retries after a successor force fails in the same buffer,
+sealed tails and checkpoint publication with already durable records.
+All 44 focused tests passed. The 34 crash tests passed 20 consecutive
+runs with assertions and two active processors.
+
+### Full regression run
+
+With the cursor change, all 43 `TestBTreeManager` tests took 444 seconds
+compared with 1,793 seconds at `764737e9` on the same machine. The three
+concurrent workloads took 125, 123 and 185 seconds in the same order as
+above. Both runs honoured explicit flushes. This is a single suite run
+per version, so use the repeated file-backed trials for the more
+controlled comparison.
+
+Maven passed 9 common and 284 RSS tests on JDK 25. Windows denied
+symbolic link creation, so the storage test skipped that check internally.
 
 ## WAL-006 Publish only complete checkpoints
 

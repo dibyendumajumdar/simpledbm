@@ -1654,12 +1654,10 @@ public final class LogManagerImpl implements LogManager {
                     }
                     // Did we flush all available records?
                     boolean flushedAllRecs = true;
-                    for (LogRecordBuffer rec : buf.records.values()) {
-                        if (rec.getLsn().compareTo(anchor.durableCurrentLsn) < 0) {
-                            // Log record is already on disk
-                            // System.err.println("SKIPPING ALREADY FLUSHED LSN=" + rec.getLsn());
-                            continue;
-                        }
+                    // The physical cursor is the next byte after the forced
+                    // prefix, including any end marker. Include an exact match.
+                    for (LogRecordBuffer rec : buf.records.tailMap(
+                            anchor.durableCurrentLsn, true).values()) {
                         if (req.upto != null
                                 && rec.getLsn().compareTo(req.upto) > 0) {
                             // System.err.println("BREAKING FLUSH AS REACHED TARGET LSN=" + req.upto);

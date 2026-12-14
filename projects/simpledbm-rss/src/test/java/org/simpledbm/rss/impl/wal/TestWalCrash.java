@@ -390,6 +390,38 @@ public class TestWalCrash extends BaseTestCase {
         }
     }
 
+    public void testFlushResumesAtCursorAcrossBuffers() {
+        CrashStorage storage = formattedLog(Mode.BUFFERED);
+        properties.setProperty("log.buffer.size", "1024");
+        LogManager log = open(storage);
+        try {
+            // Two framed records fill the first buffer. All three fit in file 1.
+            byte[] payload = new byte[512 - 28];
+            Lsn first = log.insert(payload, payload.length);
+            Lsn second = log.insert(payload, payload.length);
+            Lsn third = log.insert(payload, payload.length);
+            log.flush(first);
+            int start = storage.history().size();
+            log.flush(second);
+            assertEquals(second, log.getDurableLsn());
+            log.flush(first);
+            assertEquals(start + 2, storage.history().size());
+            log.flush(third);
+            var events = storage.history();
+            assertEquals(start + 4, events.size());
+            for (Lsn target : new Lsn[] {second, third}) {
+                var write = events.get(start++);
+                assertEquals(Operation.WRITE, write.operation());
+                assertEquals(target.getOffset(), write.offset());
+                assertEquals(512, write.length());
+                assertEquals(Operation.FORCE, events.get(start++).operation());
+            }
+            assertEquals(third, log.getDurableLsn());
+        } finally {
+            log.shutdown();
+        }
+    }
+
     public void testRetryAfterSuccessorForceFailsInSameBuffer() {
         CrashStorage storage = formattedLog(Mode.BUFFERED);
         LogManager log = open(storage);
