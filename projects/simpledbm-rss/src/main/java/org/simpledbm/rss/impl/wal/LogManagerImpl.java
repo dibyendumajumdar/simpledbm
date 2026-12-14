@@ -33,6 +33,7 @@
 package org.simpledbm.rss.impl.wal;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedList;
@@ -41,7 +42,6 @@ import java.util.TreeMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Condition;
@@ -365,22 +365,10 @@ public final class LogManagerImpl implements LogManager {
      */
     final StorageContainerFactory storageFactory;
 
-    /**
-     * Used as a method of communication between the flush thread and the
-     * archive thread. Flush thread acquires the semaphore before it starts
-     * writing to a new log file, the archive thread releases it when a log file
-     * is archived. In other words, everytime the status of a log File changes
-     * to {@link #LOG_FILE_FULL}, the semaphore is acquired, and everytime the
-     * status changes to {@link #LOG_FILE_UNUSED}, the semaphore is released.
-     * This enables a strategy for initializing the semaphore when opening the
-     * log - the occurences of LOG_FILE_FULL status is counted and the semaphore
-     * acquired as many times.
-     * 
-     * @see #setupBackgroundThreads()
-     * @see #handleFlushRequest_(FlushRequest)
-     * @see #handleNextArchiveRequest_(ArchiveRequest)
-     */
-    private Semaphore logFilesSemaphore;
+    // Protected by anchorLock. An UNUSED status alone is insufficient:
+    // the archive worker may still be forcing the control copies.
+    private final ArrayDeque<Short> reusableSlots = new ArrayDeque<>(MAX_LOG_FILES);
+    private final Condition slotAvailable;
 
     /**
      * Used to manage periodic flushes of the Log.
@@ -405,11 +393,6 @@ public final class LogManagerImpl implements LogManager {
      * logs.
      */
     ScheduledFuture<?> archiveCleaner;
-
-    /**
-     * Tracks the logIndex of the last archived file.
-     */
-    private volatile int lastArchivedFile = -1;
 
     /*
      * Note on multi-threading issues. The goals of the design are to ensure
@@ -605,6 +588,9 @@ public final class LogManagerImpl implements LogManager {
     static Message m_EW0036 = new Message('R', 'W', MessageType.ERROR, 36,
     		"Invalid log anchor (signature did not match)");
 
+    static Message m_EW0037 = new Message('R', 'W', MessageType.ERROR, 37,
+            "Inconsistent online log slots or archive sequence");
+
     /* (non-Javadoc)
      * @see org.simpledbm.rss.api.wal.LogManager#insert(byte[], int)
      */
@@ -722,11 +708,24 @@ public final class LogManagerImpl implements LogManager {
             exceptionHandler.errorThrow(getClass(), "start",
                     new LogException(new MessageInstance(m_EW0003)));
         }
-        openCtlFiles();
-        openLogFiles();
-        scanToEof();
+        ArchiveRequest[] pending;
+        try {
+            openCtlFiles();
+            pending = restoreArchiveQueue();
+            openLogFiles();
+            scanToEof();
+        } catch (RuntimeException e) {
+            closeLogFiles();
+            closeCtlFiles();
+            throw e;
+        }
+        stopArchiver = false;
         setupBackgroundThreads();
-        errored = false;
+        // Submit recovered work before allowing any new switches. Never
+        // reset errored here: the worker may fail as soon as it starts.
+        for (ArchiveRequest request : pending) {
+            submitArchiveRequest(request);
+        }
         started = true;
         stopped = false;
     }
@@ -859,25 +858,55 @@ public final class LogManagerImpl implements LogManager {
     }
 
     /**
-     * Initializes background threads and sets up any synchronisation primitives
-     * that will be used to coordinate actions between the background threads.
-     * 
-     * @see #logFilesSemaphore
+     * Rebuild from the selected control copy before scanning can rewrite it.
+     * The live range is a contiguous sequence of FULL slots followed by
+     * CURRENT. An older switch can also have sealed or already archived
+     * the outgoing file before assigning a successor.
      */
-    private void setupBackgroundThreads() {
-        logFilesSemaphore = new Semaphore(anchor.n_LogFiles - 1);
-        for (int i = 0; i < anchor.n_LogFiles; i++) {
-            if (anchor.fileStatus[i] == LOG_FILE_FULL) {
-                try {
-                    logFilesSemaphore.acquire();
-                } catch (InterruptedException e) {
-                    exceptionHandler.errorThrow(getClass(),
-                            "setupBackgroundThreads", new LogException(
-                                    new MessageInstance(m_EW0005), e));
+    private ArchiveRequest[] restoreArchiveQueue() {
+        reusableSlots.clear();
+        int current = anchor.currentLogFile;
+        int count = anchor.n_LogFiles;
+        if (count > MAX_LOG_FILES || current < 0 || current >= count
+                || anchor.archivedLogIndex < 0 || anchor.currentLogIndex <= 0) {
+            throw new LogException(new MessageInstance(m_EW0037));
+        }
+        int full = anchor.currentLogIndex - anchor.archivedLogIndex;
+        if (anchor.fileStatus[current] == LOG_FILE_CURRENT) {
+            full--;
+        }
+        if (full < 0 || full > count) {
+            throw new LogException(new MessageInstance(m_EW0037));
+        }
+        ArchiveRequest[] pending = new ArchiveRequest[full];
+        for (short slot = 0; slot < count; slot++) {
+            int index = anchor.logIndexes[slot];
+            int status = anchor.fileStatus[slot];
+            if (status == LOG_FILE_UNUSED && index == 0
+                    && (slot != current || full == 0)) {
+                reusableSlots.addLast(slot);
+            } else if (status == LOG_FILE_FULL && index > anchor.archivedLogIndex
+                    && index <= anchor.archivedLogIndex + full
+                    && (slot != current || index == anchor.currentLogIndex)) {
+                int position = index - anchor.archivedLogIndex - 1;
+                if (pending[position] != null) {
+                    throw new LogException(new MessageInstance(m_EW0037));
                 }
+                pending[position] = new ArchiveRequest(slot, index);
+            } else if (status != LOG_FILE_CURRENT || slot != current
+                    || index != anchor.currentLogIndex) {
+                throw new LogException(new MessageInstance(m_EW0037));
             }
         }
+        for (ArchiveRequest request : pending) {
+            if (request == null) {
+                throw new LogException(new MessageInstance(m_EW0037));
+            }
+        }
+        return pending;
+    }
 
+    private void setupBackgroundThreads() {
         flushService = platform.getScheduler().scheduleWithFixedDelay(
                 Priority.SERVER_TASK, new LogWriter(this), logFlushInterval,
                 logFlushInterval, TimeUnit.SECONDS);
@@ -1069,6 +1098,7 @@ public final class LogManagerImpl implements LogManager {
         archiveLock = new ReentrantLock();
         flushLock = new ReentrantLock();
         anchorLock = new ReentrantLock();
+        slotAvailable = anchorLock.newCondition();
         bufferLock = new ReentrantLock();
         buffersAvailable = bufferLock.newCondition();
         anchorWriteLock = new ReentrantLock();
@@ -1443,92 +1473,58 @@ public final class LogManagerImpl implements LogManager {
      * until the archive thread has freed up a log file.
      */
     private void logSwitch() {
-        short next_log_file;
-
-        // doLogWrite has already forced the outgoing file in every group.
-        ArchiveRequest arec = new ArchiveRequest();
+        ArchiveRequest outgoing = null;
+        ByteBuffer bb;
         anchorLock.lock();
         try {
-            if (anchor.fileStatus[anchor.currentLogFile] != LOG_FILE_CURRENT) {
-                exceptionHandler.errorThrow(getClass(), "logSwitch",
-                        new LogException(new MessageInstance(m_EW0017,
-                                anchor.currentLogFile,
-                                anchor.fileStatus[anchor.currentLogFile])));
+            short current = anchor.currentLogFile;
+            if (anchor.fileStatus[current] == LOG_FILE_CURRENT) {
+                outgoing = new ArchiveRequest(current, anchor.currentLogIndex);
+                // A one-slot log must archive its only copy before reuse.
+                if (anchor.n_LogFiles == 1) {
+                    anchor.fileStatus[current] = LOG_FILE_FULL;
+                    submitArchiveRequest(outgoing);
+                    outgoing = null;
+                }
             }
-
-            // System.err.println(Thread.currentThread().getName() + ": LogSwitch: LOG FILE STATUS OF " + anchor.currentLogFile + " CHANGED TO FULL");
-            anchor.fileStatus[anchor.currentLogFile] = LOG_FILE_FULL;
-
-            // Generate an archive request
-            arec.fileno = anchor.currentLogFile;
-            arec.logIndex = anchor.currentLogIndex;
-            // System.err.println(Thread.currentThread().getName() + ": LogSwitch: Submitting archive request log index " + arec.logIndex + " log file " + arec.fileno);
-            submitArchiveRequest(arec);
+            // A sealed outgoing slot recovered at startup is already queued.
+            while (reusableSlots.isEmpty() && !errored) {
+                try {
+                    slotAvailable.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new LogException(new MessageInstance(m_EW0018), e);
+                }
+            }
+            assertIsOpen();
+            short next = reusableSlots.removeFirst();
+            assert anchor.fileStatus[next] == LOG_FILE_UNUSED;
+            if (outgoing != null) {
+                anchor.fileStatus[current] = LOG_FILE_FULL;
+            }
+            anchor.currentLogIndex++;
+            anchor.fileStatus[next] = LOG_FILE_CURRENT;
+            anchor.logIndexes[next] = anchor.currentLogIndex;
+            anchor.currentLogFile = next;
+            bb = ByteBuffer.allocate(anchor.getStoredLength());
+            anchor.store(bb);
+            bb.flip();
+            anchorWriteLock.lock();
         } finally {
             anchorLock.unlock();
         }
-
-        // Wait for a log file to become available
         try {
-            logFilesSemaphore.acquire();
-        } catch (InterruptedException e) {
-            exceptionHandler.errorThrow(getClass(), "logSwitch",
-                    new LogException(new MessageInstance(m_EW0018), e));
-        }
-
-        ByteBuffer bb = null;
-
-        // We need to determine the next log file to use
-        // Note that we hold the flushLock, so we are the only active flush
-        anchorLock.lock();
-        try {
-            try {
-                // next_log_file = (short) (anchor.currentLogFile + 1);
-                next_log_file = anchor.currentLogFile;
-                while (anchor.fileStatus[next_log_file] != LOG_FILE_UNUSED) {
-                    // System.err.println("SKIPPING LOG FILE THAT IS STILL IN USE");
-                    next_log_file++;
-                    if (next_log_file == anchor.n_LogFiles) {
-                        next_log_file = 0;
-                    }
-                    if (next_log_file == anchor.currentLogFile) {
-                        break;
-                    }
-                }
-
-                if (anchor.fileStatus[next_log_file] != LOG_FILE_UNUSED) {
-                    //System.err.println("Saved Log File=" + savedLogFile);
-                    //System.err.println("Saved Log Index=" + savedLogIndex);
-                    //System.err.println("Current Log File=" + anchor.currentLogFile);
-                    //System.err.println("Current Log Index=" + anchor.currentLogIndex);
-                    //for (int j = 0; j < anchor.n_LogFiles; j++) {
-                    //	System.err.println("FileStatus[" + j + "]=" + anchor.fileStatus[j]);
-                    //}
-                    exceptionHandler.errorThrow(getClass(),
-                            "logSwitch", new LogException(new MessageInstance(
-                                    m_EW0018)));
-                } else {
-                    anchor.currentLogIndex++;
-                    //System.err.println(Thread.currentThread().getName() + ": LogSwitch: LOG FILE STATUS OF " + next_log_file + " CHANGED TO CURRENT");
-                    anchor.fileStatus[next_log_file] = LOG_FILE_CURRENT;
-                    anchor.logIndexes[next_log_file] = anchor.currentLogIndex;
-                    anchor.currentLogFile = next_log_file;
-                }
-                int n = anchor.getStoredLength();
-                bb = ByteBuffer.allocate(n);
-                anchor.store(bb);
-                bb.flip();
-                anchorWriteLock.lock();
-            } finally {
-                anchorLock.unlock();
-            }
+            // A preceding archive control update may have failed while
+            // this switch was waiting for the control writer.
+            assertIsOpen();
             updateLogAnchors(bb);
         } finally {
-            if (anchorWriteLock.isHeldByCurrentThread()) {
-                anchorWriteLock.unlock();
-            }
+            anchorWriteLock.unlock();
         }
         resetLogFiles(anchor.currentLogFile);
+        if (outgoing != null) {
+            submitArchiveRequest(outgoing);
+        }
     }
 
     /**
@@ -1719,33 +1715,24 @@ public final class LogManagerImpl implements LogManager {
         }
 
         if (totalFlushCount > 0 || anchorDirty) {
-            ByteBuffer bb = null;
+            ByteBuffer bb;
+            anchorLock.lock();
             try {
-                anchorLock.lock();
-                try {
-                    if (anchorDirty) {
-                        int n = anchor.getStoredLength();
-                        bb = ByteBuffer.allocate(n);
-                        anchor.store(bb);
-                        bb.flip();
-                        /*
-                         * Since we do not want to hold on to the anchorlock
-                         * while the anchor is being written, we obtain the
-                         * anchor write lock which prevents multiple writes to
-                         * the anchor concurrently.
-                         */
-                        anchorWriteLock.lock();
-                    }
-                } finally {
-                    anchorLock.unlock();
+                if (!anchorDirty) {
+                    return;
                 }
+                bb = ByteBuffer.allocate(anchor.getStoredLength());
+                anchor.store(bb);
+                bb.flip();
+                anchorWriteLock.lock();
             } finally {
-                if (bb != null) {
-                    updateLogAnchors(bb);
-                }
-                if (anchorWriteLock.isHeldByCurrentThread()) {
-                    anchorWriteLock.unlock();
-                }
+                anchorLock.unlock();
+            }
+            try {
+                assertIsOpen();
+                updateLogAnchors(bb);
+            } finally {
+                anchorWriteLock.unlock();
             }
         }
     }
@@ -1814,18 +1801,10 @@ public final class LogManagerImpl implements LogManager {
     void handleNextArchiveRequest(ArchiveRequest request) {
         archiveLock.lock();
         try {
-            if (lastArchivedFile == -1) {
-                lastArchivedFile = request.logIndex;
-            } else {
-                if (request.logIndex != lastArchivedFile + 1) {
-                    this.errored = true;
-                    exceptionHandler.errorThrow(getClass(),
-                            "handleNextArchiveRequest", new LogException(
-                                    new MessageInstance(m_EW0020,
-                                            lastArchivedFile + 1,
-                                            request.logIndex)));
-                }
-                lastArchivedFile = request.logIndex;
+            // Only this worker advances the contiguous archive boundary.
+            if (request.logIndex != anchor.archivedLogIndex + 1) {
+                throw new LogException(new MessageInstance(m_EW0020,
+                        anchor.archivedLogIndex + 1, request.logIndex));
             }
             handleNextArchiveRequest_(request);
         } finally {
@@ -1881,6 +1860,11 @@ public final class LogManagerImpl implements LogManager {
                 readLocks[request.fileno].unlock();
             }
             updateLogAnchors(bb);
+        } catch (RuntimeException e) {
+            // Stop queued control writers before releasing anchorWriteLock.
+            // The worker signals slot waiters after dropping this lock.
+            errored = true;
+            throw e;
         } finally {
             if (anchorWriteLock.isHeldByCurrentThread())
                 anchorWriteLock.unlock();
@@ -1888,7 +1872,13 @@ public final class LogManagerImpl implements LogManager {
         /*
          * Inform the log flush thread that a log file is now available.
          */
-        logFilesSemaphore.release();
+        anchorLock.lock();
+        try {
+            reusableSlots.addLast(request.fileno);
+            slotAvailable.signal();
+        } finally {
+            anchorLock.unlock();
+        }
     }
 
     /**
@@ -2119,6 +2109,7 @@ public final class LogManagerImpl implements LogManager {
             scanLsn = FIRST_LSN;
         }
 
+        boolean sealedCurrent = false;
         LogRecord logrec;
         for (;;) {
             try {
@@ -2135,16 +2126,18 @@ public final class LogManagerImpl implements LogManager {
             }
             durableLsn = scanLsn;
             if (logrec.getDataLength() == 0) {
-                /*
-                 * TODO: Strictly speaking this should not be necessary, as log
-                 * switches always result in the control files being updated.
-                 */
+                sealedCurrent = scanLsn.getIndex() == anchor.currentLogIndex;
                 scanLsn = advanceToNextFile(scanLsn);
             } else {
                 scanLsn = advanceToNextRecord(scanLsn,
                         calculateLogRecordSize(logrec.getDataLength()));
             }
             currentLsn = scanLsn;
+        }
+        // A one-slot or legacy archive-first switch can leave no CURRENT
+        // slot. Only resume that handoff if the outgoing marker was read.
+        if (anchor.fileStatus[anchor.currentLogFile] != LOG_FILE_CURRENT && !sealedCurrent) {
+            throw new LogException(new MessageInstance(m_EW0037));
         }
         anchor.durableLsn = durableLsn;
         anchor.currentLsn = currentLsn;
@@ -2155,10 +2148,16 @@ public final class LogManagerImpl implements LogManager {
 
     void logException(Class<?> klass, String methodName, Message key,
             Exception e) {
+        exceptions.add(e);
+        anchorLock.lock();
+        try {
+            errored = true;
+            slotAvailable.signalAll();
+        } finally {
+            anchorLock.unlock();
+        }
         logger.error(klass, methodName,
                 new MessageInstance(key).toString(), e);
-        exceptions.add(e);
-        errored = true;
     }
 
     final boolean isErrored() {
@@ -2376,9 +2375,13 @@ public final class LogManagerImpl implements LogManager {
      * @author Dibyendu Majumdar
      */
     static final class ArchiveRequest {
-        int fileno;
+        final short fileno;
+        final int logIndex;
 
-        int logIndex;
+        ArchiveRequest(short fileno, int logIndex) {
+            this.fileno = fileno;
+            this.logIndex = logIndex;
+        }
     }
 
     /**
@@ -3103,16 +3106,9 @@ public final class LogManagerImpl implements LogManager {
      * handled sequentially in FIFO order to ensure that the logs are archived
      * properly.
      * <p>
-     * As this handler may be executed from a ThreadPoolExecutor, we need to
-     * take special measures to ensure that all requests are processed in FIFO
-     * order. Requests are sent to a BlockingQueue. The Handler receives the
-     * requests from the queue and processes them one by one. At each run of the
-     * handler all outstanding archive requests are completed.
-     * <p>
-     * The handler acquires the archiveLock in a tryLock() mode so as not to
-     * block. This ensures that if multiple handlers are executed concurrently,
-     * only one will process the queue. The other handlers will simply return.
-     * 
+     * The single-thread executor processes recovered and new requests in
+     * submission order. Each handler owns one request.
+     *
      * @author Dibyendu Majumdar
      * @since Jul 5, 2005
      */

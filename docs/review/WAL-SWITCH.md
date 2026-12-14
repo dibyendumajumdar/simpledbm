@@ -2,10 +2,16 @@
 
 [WAL review](wal.md) | [Requirements](WAL-REQUIREMENTS.md#r7-switching-restart-and-shutdown)
 
-Design proposal against `6e9d9c3f`. WAL-001 concerns publication of the
+Original proposal against `6e9d9c3f`. WAL-001 concerns publication of the
 successor. WAL-002 concerns progress when restart finds full slots. The
 two cases meet at the same crash boundary. No change to the public API,
 LSN encoding, record framing or version 1 control layout is proposed.
+
+**Implementation status.** [WAL-002](wal.md#wal-002-resume-archiving-after-restart)
+implements restart of pending archives, specific slot ownership and
+failure notification. For multi-slot pools the writer now queues the
+outgoing job after switching. The header still follows publication of
+the control mapping. The next step is sealed-tail recovery.
 
 ## Decision
 
@@ -23,7 +29,7 @@ the writer. Bounded buffer capacity still limits how far inserts can
 run ahead. [The existing test](wal.md#storage-fault-tests) covers a
 pause at the successor header write.
 
-## What goes wrong today
+## Original failure modes
 
 In [LogManagerImpl](../../projects/simpledbm-rss/src/main/java/org/simpledbm/rss/impl/wal/LogManagerImpl.java),
 `logSwitch` marks the outgoing slot full and submits its archive job
@@ -41,7 +47,7 @@ Moving the header write earlier addresses only part of the problem.
   does not identify them. With three slots, A can be current, B awaiting
   its release force and C durably unused. A writer holding C's permit
   can find B first. Overwriting B could invalidate the old control image.
-  This interleaving is an inspection finding to test.
+  WAL-002 now tracks specific reusable slots.
 - `setupBackgroundThreads` accounts for persisted full slots without
   recreating their jobs. With one full slot and one current slot, the
   next switch can wait forever.
@@ -152,7 +158,7 @@ Use bounded waits and explicit events.
 
 | Order | Change | Decisive test |
 | --- | --- | --- |
-| 1 | Recover full slots and identify durable free slots (WAL-002). | Restart with two slots and no free slot. Force the next switch. Pause B's release in the three-slot case and prove only C is eligible. Fail the worker and check waiters exit. |
+| 1 | Completed in WAL-002. Recover full slots and identify durable free slots. | Restart with two slots and no free slot. Force the next switch. Pause B's release in the three-slot case and prove only C is eligible. Fail the worker and check waiters exit. |
 | 2 | Separate the restart positions and handle a sealed tail. | Crash with only the marker durable, then with an empty mapped successor. Check the next LSN, reverse traversal and repeated restart. Inject a read failure in required history. |
 | 3 | Prepare before publication and defer archive submission (WAL-001). | Run the existing interrupted-header probe unconditionally. Interrupt each group write and force, each control copy, publication before enqueue and the first successor force. Repeat with synchronous and buffered storage. |
 | 4 | Check interactions with checkpoint and retention. | Switch between checkpoint begin and end, stall the end force, and run the cleaner. The previous checkpoint and its recovery range must remain available. |
@@ -160,11 +166,10 @@ Use bounded waits and explicit events.
 ### Compatibility questions
 
 The default two-slot pool can use this protocol. A one-slot pool cannot
-reserve a distinct successor. The current setter checks only the upper
-limit. Decide how to support existing one-slot databases before changing
-the switch path. An archive-first transition would need a recoverable
-state in which the archive alone owns the sealed file. Do not let a
-one-slot writer wait for a slot it alone can release.
+reserve a distinct successor. WAL-002 preserves its archive-first handoff.
+After the release is durable, the archive alone owns the sealed file.
+Restart must find its end marker before continuing. Keep that intermediate
+state recoverable when changing header publication in WAL-001.
 
 The storage interface also needs an explicit contract for persistence of
 new archive names. The test model assumes persistent names. A file force

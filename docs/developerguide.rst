@@ -715,13 +715,18 @@ log buffers. Log records are written out to log files either because
 of a client request to flush the log, or because of the periodic
 flush event.
 
-During a flush, the system determines which log file to use. There
-is the notion of Current log file, which is where writes are
-expected to occur. If the current log file is full, it is put into a
-queue for archiving, and the log file is switched. Until an online
-log file has been archived, its physical file cannot be reused. A
-separate archive thread monitors archive requests and archives log
-files in the background.
+An insert assigns the logical file number and offset in memory. The
+writer switches physical files during a flush. With two or more files
+per group, it takes a reusable slot, switches files and queues the
+outgoing file for archiving. With only one slot, the writer must wait
+for that file to be archived before reusing it.
+
+The archive worker copies full files in logical order. A slot becomes
+reusable only after the archive and the control copies recording its
+release have been flushed. On restart the Log Manager reconstructs
+pending archive requests from the control file before accepting new
+switches. If archiving fails, a writer waiting for a slot receives an
+error.
 
 Only one flush is permitted to execute at any point in time.
 Similarly, only one archive is permitted to execute at any point in

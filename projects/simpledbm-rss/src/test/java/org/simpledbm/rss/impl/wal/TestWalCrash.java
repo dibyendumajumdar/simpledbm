@@ -34,7 +34,9 @@ package org.simpledbm.rss.impl.wal;
 import java.util.Arrays;
 import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 
 import org.simpledbm.junit.BaseTestCase;
@@ -54,7 +56,7 @@ public class TestWalCrash extends BaseTestCase {
         properties.setProperty("log.file.size", "2048");
         properties.setProperty("log.buffer.size", "2048");
         properties.setProperty("log.buffer.limit", "3");
-        properties.setProperty("log.group.files", "4");
+        properties.putIfAbsent("log.group.files", "4");
         // Start with a known durable database, independently of the
         // persistence of control files during creation.
         CrashStorage initial = new CrashStorage(Mode.SYNCHRONOUS);
@@ -112,7 +114,7 @@ public class TestWalCrash extends BaseTestCase {
         }
     }
 
-    public void testBufferedCreationAndCheckpoint() {
+    public void testBufferedCreationAndCheckpoint() throws Exception {
         CrashStorage initial = new CrashStorage(Mode.BUFFERED);
         new LogFactoryImpl(platform, initial, properties).createLog();
         CrashStorage storage = initial.crashImage(Mode.BUFFERED);
@@ -129,7 +131,8 @@ public class TestWalCrash extends BaseTestCase {
             // need forcing and a failed control update must remain pending.
             failForce(storage, log, end, "ctl.1");
             int beforeRetry = storage.history().size();
-            log.flush(end);
+            // A reentrant retry on the same thread hides a leaked lock.
+            flushOnWorker(log, end);
             // No crash point between writing the checksum and its body.
             // Both copies must be retried, including the failed second one.
             var history = storage.history();
@@ -256,6 +259,223 @@ public class TestWalCrash extends BaseTestCase {
         assertEquals(new Lsn(index, 17), position);
         assertArrayEquals(bytes, log.read(position).getData());
         return position;
+    }
+
+    private static void awaitRelease(CountDownLatch release) {
+        try {
+            if (!release.await(15, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("Archive gate timed out");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static void flushOnWorker(LogManager log, Lsn target) throws Exception {
+        FutureTask<Void> flush = new FutureTask<>(() -> log.flush(target), null);
+        Thread worker = Thread.ofPlatform().start(flush);
+        try {
+            flush.get(5, TimeUnit.SECONDS);
+        } finally {
+            flush.cancel(true);
+            worker.join(5000);
+            assertFalse(worker.isAlive());
+        }
+    }
+
+    // The archive name already exists at the crash, but its bytes
+    // have not been forced. The corresponding online slot is FULL.
+    private CrashStorage pendingArchives(int slots, int firstPending, int current) throws Exception {
+        properties.setProperty("log.group.files", Integer.toString(slots));
+        CrashStorage storage = formattedLog(Mode.BUFFERED);
+        LogManager log = open(storage);
+        CountDownLatch paused = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        storage.before = event -> {
+            if (event.operation() == Operation.FORCE && event.name().equals("./" + firstPending + ".log")) {
+                paused.countDown();
+                awaitRelease(release);
+            }
+        };
+        try {
+            for (int i = 1; i <= current; i++) {
+                log.flush(append(log, i));
+            }
+            assertTrue(paused.await(5, TimeUnit.SECONDS));
+            return storage.crashImage(Mode.BUFFERED);
+        } finally {
+            release.countDown();
+            log.shutdown();
+        }
+    }
+
+    public void testRestartResubmitsFullSlotBeforeNextSwitch() throws Exception {
+        checkArchiveRestart(2, 1);
+    }
+
+    public void testRestartArchivesWrappedSlotsInLogicalOrder() throws Exception {
+        checkArchiveRestart(3, 3);
+    }
+
+    private void checkArchiveRestart(int slots, int firstPending) throws Exception {
+        int next = firstPending + slots;
+        CrashStorage image = pendingArchives(slots, firstPending, next - 1);
+        CountDownLatch resumed = new CountDownLatch(slots - 1);
+        image.before = event -> {
+            if (event.operation() == Operation.FORCE && event.name().endsWith(".log")) {
+                resumed.countDown();
+            }
+        };
+        LogManager log = open(image);
+        CrashStorage again;
+        try {
+            assertTrue("Restart did not resume archiving", resumed.await(5, TimeUnit.SECONDS));
+            int expected = firstPending;
+            for (var event : image.history()) {
+                // The force hook runs before the storage records completion.
+                // The preceding write is already in the history.
+                if (event.operation() == Operation.WRITE && event.name().endsWith(".log")) {
+                    assertEquals("./" + expected++ + ".log", event.name());
+                }
+            }
+            assertEquals(next - 1, expected);
+            Lsn target = append(log, next);
+            flushOnWorker(log, target);
+            assertEquals(target, log.getDurableLsn());
+            again = image.crashImage(Mode.BUFFERED);
+        } finally {
+            log.shutdown();
+        }
+        LogManager restarted = open(again);
+        try {
+            for (int i = 1; i <= next; i++) {
+                assertArrayEquals(record(i), restarted.read(new Lsn(i, 17)).getData());
+            }
+        } finally {
+            restarted.shutdown();
+        }
+    }
+
+    public void testArchiveFailureWakesWaitingWriter() throws Exception {
+        checkReleaseInProgress(2, true);
+    }
+
+    public void testArchiveFailureStopsQueuedControlWriter() throws Exception {
+        checkReleaseInProgress(3, true);
+    }
+
+    public void testSwitchUsesDurablyFreeSlot() throws Exception {
+        checkReleaseInProgress(3, false);
+    }
+
+    private void checkReleaseInProgress(int slots, boolean fail) throws Exception {
+        CrashStorage image = pendingArchives(slots, 1, 2);
+        CountDownLatch paused = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        long starter = Thread.currentThread().threadId();
+        image.before = event -> {
+            // Pause the archive worker's last control force, after slot 0
+            // has been marked UNUSED in memory. Ignore startup control I/O.
+            if (event.thread() != starter && event.operation() == Operation.FORCE
+                    && event.name().equals("ctl.1") && paused.getCount() != 0) {
+                paused.countDown();
+                awaitRelease(release);
+                if (fail) {
+                    throw new IllegalStateException("Injected archive control failure");
+                }
+            }
+        };
+        LogManager log = open(image);
+        try {
+            assertTrue(paused.await(5, TimeUnit.SECONDS));
+            Lsn target = append(log, 3);
+            FutureTask<Void> flush = new FutureTask<>(() -> log.flush(target), null);
+            Thread writer = Thread.ofPlatform().start(flush);
+            try {
+                // With two slots the writer needs capacity. With three
+                // it can select slot 2 but must serialize control writes.
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (writer.getState() != Thread.State.WAITING && !flush.isDone()
+                        && System.nanoTime() < deadline) {
+                    Thread.yield();
+                }
+                assertEquals(Thread.State.WAITING, writer.getState());
+                release.countDown();
+                try {
+                    flush.get(5, TimeUnit.SECONDS);
+                    assertFalse("Writer acknowledged failed archive release", fail);
+                    assertEquals(target, log.getDurableLsn());
+                    assertTrue(image.history().stream().anyMatch(event ->
+                            event.operation() == Operation.WRITE && event.offset() == 0
+                                    && event.name().equals("./a.2")));
+                } catch (ExecutionException e) {
+                    if (!fail || !(e.getCause() instanceof LogException)) {
+                        throw e;
+                    }
+                    assertEquals(new Lsn(2, 17), log.getDurableLsn());
+                }
+            } finally {
+                release.countDown();
+                flush.cancel(true);
+                writer.join(5000);
+                assertFalse(writer.isAlive());
+            }
+        } finally {
+            release.countDown();
+            log.shutdown();
+        }
+    }
+
+    public void testOneSlotArchivesBeforeReuse() throws Exception {
+        properties.setProperty("log.group.files", "1");
+        CrashStorage storage = formattedLog(Mode.BUFFERED);
+        LogManager log = open(storage);
+        try {
+            Lsn first = append(log, 1);
+            Lsn second = append(log, 2);
+            // The archive worker has forced the release. Fail the writer's
+            // next control force so the crash image still has no CURRENT slot.
+            failForce(storage, log, second, "ctl.0");
+            CrashStorage image = storage.crashImage(Mode.BUFFERED);
+            LogManager restarted = open(image);
+            try {
+                assertArrayEquals(record(1), restarted.read(first).getData());
+                assertEquals(second, append(restarted, 2));
+                flushOnWorker(restarted, second);
+                assertEquals(second, restarted.getDurableLsn());
+                assertArrayEquals(record(1), restarted.read(first).getData());
+            } finally {
+                restarted.shutdown();
+            }
+        } finally {
+            log.shutdown();
+        }
+    }
+
+    public void testRestartRejectsGapBeforeRewritingControlFiles() {
+        CrashStorage storage = formattedLog(Mode.BUFFERED);
+        LogManagerImpl log = (LogManagerImpl) open(storage);
+        try {
+            // Simulate a correctly checksummed control copy that has lost
+            // the mapping for file 1 without having archived it.
+            log.anchor.currentLogIndex = 2;
+            log.anchor.logIndexes[log.anchor.currentLogFile] = 2;
+            log.setCheckpointLsn(new Lsn(), new Lsn());
+            log.flush();
+        } finally {
+            log.shutdown();
+        }
+        CrashStorage image = storage.crashImage(Mode.BUFFERED);
+        try {
+            open(image).shutdown();
+            fail("Accepted an archive gap");
+        } catch (LogException expected) {
+            assertTrue(expected.getMessage().contains("ERW00037"));
+            for (var event : image.history()) {
+                assertEquals(Operation.READ, event.operation());
+            }
+        }
     }
 
     public void testFailedSwitchForceDoesNotAcknowledgeSuccessor() {

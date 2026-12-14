@@ -57,16 +57,18 @@ checkpoint captures it.
 
 ## Existing switch protocol
 
-[Crash-safe file switching](WAL-SWITCH.md) proposes a compatible ordering
-for WAL-001 and WAL-002. The following describes the current implementation.
+[Crash-safe file switching](WAL-SWITCH.md) describes the intended ordering.
+The following describes the implementation after WAL-002.
 
 In [LogManagerImpl](../../projects/simpledbm-rss/src/main/java/org/simpledbm/rss/impl/wal/LogManagerImpl.java),
 `insert` assigns LSNs and inserts an end marker when the next record will
 not fit. The flush path performs the physical switch later. It flushes the
-current groups, marks the slot full, submits an archive request and waits
-for a free slot. It persists the new mapping and rewrites the slot header.
+current groups and waits for a durably released slot. With two or more
+slots it marks the outgoing file full and the successor current together.
+It persists the new mapping, rewrites the slot header and submits the
+archive request. A one-slot log must archive before reusing its slot.
 The archive worker copies group zero into a numbered file, flushes it,
-updates the mapping and releases a permit. Reads use the archive boundary
+updates the mapping and releases that specific slot. Reads use the archive boundary
 to choose between a numbered archive file and a mapped slot.
 
 Preallocation keeps file creation off the normal switch path. The fixed pool
@@ -74,14 +76,14 @@ also makes flush progress depend on the archive worker when the pool fills.
 
 ## Risks to reproduce
 
-[Storage fault tests](#storage-fault-tests) reproduced WAL-001 and WAL-003.
-WAL-003 is fixed for storage that honours flush requests. WAL-001 remains
-open. The remaining scenarios are inspection findings pending dedicated tests.
+[Storage fault tests](#storage-fault-tests) reproduced WAL-001, WAL-002
+and WAL-003. WAL-001 remains open. The remaining scenarios are inspection
+findings pending dedicated tests.
 
 | ID | Priority | Evidence and proposed test |
 | --- | --- | --- |
 | WAL-001 | High | `logSwitch` calls `updateLogAnchors` before `resetLogFiles`. Stop between the two. Check whether `openLogFile` rejects the old header and prevents restart. Repeat between header writes in mirrored groups. |
-| WAL-002 | High | `setupBackgroundThreads` deducts permits for persisted FULL slots but does not resubmit their archive jobs. Restart with two slots, one FULL and one CURRENT. Force another switch under a deadline and verify every retained LSN remains readable. A later archive must never advance the archive boundary over a missing file. |
+| WAL-002 | Fixed | [Resume archiving after restart](#wal-002-resume-archiving-after-restart). Reconstruct the contiguous backlog, track reusable slots individually and wake writers on archive failure. |
 | WAL-003 | Fixed | [Force data and control files](#wal-003-force-data-and-control-files). Buffered storage lost acknowledged records and could lose the initial control files. |
 | WAL-004 | High | `scanToEof` treats every exception from `read` as end of log and writes the resulting anchor. Inject a read failure in a known durable record. Distinguish that error from an incomplete final append and verify that recovery does not silently shorten the log. |
 | WAL-005 | High | With `log.disableFlushRequests=true` and a clean anchor, dirty-page eviction can bypass the requested WAL force. Use a storage double to check whether a data page can reach persistent storage before its log record. |
@@ -153,6 +155,52 @@ mvn -B -o -f build/pom.xml -pl :simpledbm-rss -am "-Dtest=TestWalCrash" "-Dwal.t
 | --- | --- | --- |
 | WAL-001 | Take the synchronous image at the paused header write. The control files already select the successor. | Restart rejects the old header of `./a.1` with `SIMPLEDBM-ERW00013`. Even the previously acknowledged first record is inaccessible through normal startup. |
 | WAL-003 | Start from a synchronously formatted log, reopen with buffered writes, append three bytes and flush through `(1, 17)`. | The manager reports `(1, 17)` durable. Restart returns `(0, 0)`. No switch or archive work is required to lose this record. |
+
+## WAL-002 Resume archiving after restart
+
+On `f5061b60`, the two-slot test crashed after the writer forced the
+successor but before the worker forced archive 1. Startup counted the
+full slot against capacity and never resubmitted its job. The test
+timed out waiting for the archive to resume. A later archive could
+also have skipped the missing file because the first job established
+its own starting index.
+
+Startup now checks the online range against the published archive
+boundary before scanning can rewrite the controls. A gap, duplicate
+index or inconsistent slot mapping fails startup. The single worker
+receives the reconstructed requests in logical order before new
+switches are admitted. An unpublished archive can be copied again
+from its full slot even if the archive name already exists.
+
+The writer waits on a condition for a specific reusable slot or an
+error. The worker drains online readers under the slot lock, redirects
+reads to the forced archive and adds the slot to the free queue only
+after forcing all control copies. The live `UNUSED` flag alone does
+not confer ownership. A failed archive control update stops a queued
+control writer and wakes a writer waiting for capacity. A checkpoint
+force failure now releases the control-write lock in a `finally` block.
+Retrying on another thread exercises that cleanup.
+
+For a native port, use a bounded queue of slot numbers under the mapping
+lock. A queued archive request owns its slot and logical index until
+the worker completes or the manager stops. Only the flush writer removes
+free slots. In a one-slot or legacy archive-first handoff, require the
+outgoing marker before resuming without a current slot.
+
+The tests cover the default two slots, wrapped full files 3 and 4 in a
+three-slot pool, a second crash after the next switch, an unpublished
+archive, a control image with a gap, worker failure with and without a
+spare slot, and a crash after releasing the sole slot. All 15 regular
+`TestWalCrash` cases passed 60 consecutive runs with assertions enabled
+and two active processors. The full JDK 25 Maven run passed 9 common
+and 264 RSS tests. Windows denied symbolic link creation, so the storage
+test skipped that check internally. The optional interrupted-header
+probe reproduced only WAL-001.
+
+The control mapping still precedes the successor header (WAL-001).
+The scanner can still expose a trailing marker as the last LSN. The
+condition handles reported worker failures. It cannot interrupt a
+storage call that never returns.
 
 ## WAL-003 Force data and control files
 
