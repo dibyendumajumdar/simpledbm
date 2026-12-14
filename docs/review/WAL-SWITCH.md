@@ -12,8 +12,9 @@ implements restart of pending archives, specific slot ownership and
 failure notification. For multi-slot pools the writer now queues the
 outgoing job after switching. [Sealed-tail recovery](wal.md#recovery-at-a-file-boundary)
 retains the physical link without exposing the marker. [WAL-001](wal.md#wal-001-prepare-the-successor-before-publication)
-forces the successor headers before publishing the new mapping. The
-checkpoint and retention requirements below remain open under WAL-006.
+forces the successor headers before publishing the new mapping.
+[WAL-006](wal.md#wal-006-publish-only-complete-checkpoints) keeps pending checkpoints
+out of switch and archive snapshots.
 
 ## Decision
 
@@ -116,8 +117,8 @@ mapping. No path may wait for the serializer while holding the append
 or mapping lock. Capture only the needed fields, release short locks,
 perform I/O, then install the committed fields. Never replace a newer
 append position with the position in an older snapshot. Switch publication
-now follows this lock order. The pending checkpoint fields still require
-separate staging ([WAL-006](wal.md#risks-to-reproduce)).
+now follows this lock order. Checkpoint publication uses the same serializer
+and installs the new retention limit after forcing every control copy.
 
 ## Restart rules
 
@@ -163,7 +164,7 @@ Use bounded waits and explicit events.
 | 1 | Completed in WAL-002. Recover full slots and identify durable free slots. | Restart with two slots and no free slot. Force the next switch. Pause B's release in the three-slot case and prove only C is eligible. Fail the worker and check waiters exit. |
 | 2 | Completed. Separate the restart positions and handle a sealed tail. | Crash with only the marker durable, then with an empty mapped successor. Check the next LSN, reverse traversal and repeated restart. Inject a read failure in required history. |
 | 3 | Completed in WAL-001. Prepare before publication and defer archive submission. | The interrupted-header test runs unconditionally. Capture each group write and force, each control copy and the first successor force. Repeat with synchronous and buffered storage. |
-| 4 | Check interactions with checkpoint and retention. | Switch between checkpoint begin and end, stall the end force, and run the cleaner. The previous checkpoint and its recovery range must remain available. |
+| 4 | Completed in WAL-006. Stage the checkpoint and retention limit together. | Switch between checkpoint begin and end, fail the end force and run the cleaner. Recover the previous checkpoint, retry the flush and verify cleanup. |
 
 ### Compatibility questions
 

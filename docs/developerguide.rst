@@ -987,9 +987,15 @@ In the following example, both records have already been appended.
 
 The oldest interesting LSN takes account of the checkpoint begin,
 the first record of each live transaction and the recovery positions
-of dirty or potentially dirty pages. A pending checkpoint must not
-permit deletion of history needed by the previous durable checkpoint.
-The safety of this ordering during a log switch is under review.
+of dirty or potentially dirty pages. The transaction manager excludes
+other inserts while writing and registering the pair. This lets the log
+manager capture the end LSN without decoding the checkpoint records.
+
+A switch or archive update continues to record the previous checkpoint
+until a flush has made the end record durable. The flush then writes and
+forces all control copies before the cleaner can use the new retention
+limit. If a control write fails, a later flush retries publication even
+when the end record is already on disk.
 
 ============
 Lock Manager

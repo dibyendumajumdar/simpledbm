@@ -112,14 +112,26 @@ internally.
 mvn -B -o -f build/pom.xml -pl :simpledbm-rss -am test
 ```
 
+## Checkpoint record ordering
+
+Restart reads the record immediately following checkpoint begin as
+checkpoint end. Container-open logging previously bypassed the transaction
+manager latch and could split that pair. Non-transaction logging now holds
+the shared latch through insertion. Post-commit actions already run under
+the shared latch or during single-threaded restart, so they use the internal
+insert directly. This avoids requiring a recursive latch in a native port.
+
+`testContainerOpenExcludesCheckpoint` pauses the open record during
+serialization and verifies that another thread cannot acquire the
+exclusive checkpoint latch. [WAL-006](wal.md#wal-006-publish-only-complete-checkpoints) covers publication after insertion.
+
 ## Follow-ups and portability
 
 - Keep the prepare and end flushes pending a test of failure between
   them. Restart excludes prepared transactions from undo and clears the
   transaction table after recovery. Decide how a durable prepare without
   end should resolve for local transactions before changing the protocol.
-  See [WAL-005 and WAL-006](wal.md#risks-to-reproduce) for physical
-  durability and checkpoint publication tests.
+  See [WAL-005](wal.md#risks-to-reproduce) for physical durability.
 - [FSM-005 and FSM-006](fsm.md#container-recovery) cover interrupted
   physical deletion, completed drops, ID reuse and bootstrap page redo.
 - The [index restart tests](im.md#restart-coverage) now take a checkpoint

@@ -60,8 +60,8 @@ mvn -B -o -f build/pom.xml -pl :simpledbm-rss -am test
   a missed update between log insertion and `setDirty`. Checkpoints now
   include pinned pages with a sampled LSN. Restart tests cover both sides
   of `setDirty`. The [index restart tests](im.md#restart-coverage) cover
-  partial split and merge writes. [WAL-005 and WAL-006](wal.md#risks-to-reproduce)
-  remain open.
+  partial split and merge writes. [WAL-006](wal.md#wal-006-publish-only-complete-checkpoints) covers checkpoint publication.
+  [WAL-005](wal.md#risks-to-reproduce) remains open.
 - During `fsm`, verify that drop excludes new loads and waits for previous
   users. Invalidation scans the LRU. A pending load exists only in the hash
   table until its page is available. Test container ID reuse under this rule.

@@ -634,11 +634,16 @@ public final class TransactionManagerImpl implements TransactionManager {
     }
 
     /**
-     * Inserts non-transaction related log record. No latching needed.
+     * Keep non-transaction records out of the consecutive checkpoint pair.
      */
     public final Lsn logNonTransactionRelatedOperation(Loggable operation) {
         if (operation instanceof NonTransactionRelatedOperation) {
-            return doLogInsert(operation);
+            latch.sharedLock();
+            try {
+                return doLogInsert(operation);
+            } finally {
+                latch.unlockShared();
+            }
         } else {
             exceptionHandler.errorThrow(this.getClass(),
                     "logNonTransactionRelatedOperation",
@@ -769,21 +774,9 @@ public final class TransactionManagerImpl implements TransactionManager {
                             + ", oldestInterestingLSN = " + undoLWM);
         }
 
-        /*
-         * Note that the checkpointLsn is updated after the checkpoint logs have been
-         * generated but before the log flush. Since the checkpointLsn is part of the
-         * Log Anchor, it will be written after the log records have been flushed. Therefore,
-         * the Log Anchor will always point to a valid checkpoint record. If the system
-         * fails after writing the log records but before writing the Log Anchor, then the
-         * Log Anchor will retain its existing checkpointLsn.
-         */
+        // Stage the pair while the end record is still the last insert.
+        // The flush publishes it only after forcing the end record.
         logmgr.setCheckpointLsn(checkpointLsn, undoLWM);
-        /*
-         * According to Mohan the log flush is not needed. But because setting checkpointLsn 
-         * will result in the log Anchor being updated at next flush, we do the flush
-         * now. 
-         * TODO: Explore alternatives.
-         */
         logmgr.flush(flushLsn);
     }
 
@@ -1288,7 +1281,8 @@ public final class TransactionManagerImpl implements TransactionManager {
                 TransactionalModule module = moduleRegistry.getModule(action
                         .getModuleId());
                 moduleRedo(module, action);
-                logNonTransactionRelatedOperation(action);
+                // Commit already holds the shared latch. Restart runs alone.
+                doLogInsert(action);
                 iter.remove();
             }
         }

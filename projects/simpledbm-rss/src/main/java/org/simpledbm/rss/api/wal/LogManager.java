@@ -109,21 +109,24 @@ public interface LogManager {
     Lsn getDurableLsn();
 
     /**
-     * Returns the LSN of the last Checkpoint log record.
+     * Returns the begin LSN of the last published checkpoint.
      */
     Lsn getCheckpointLsn();
 
     /**
-     * Get the LSN of the oldest log record that may be of interest for recovery
-     * purposes.
+     * Returns the earliest LSN needed for recovery from the published checkpoint.
      */
     Lsn getOldestInterestingLsn();
 
     /**
-     * Sets the LSN of the latest Checkpoint log record. Log Manager must ensure
-     * that this is reliably recorded on disk.
-     * 
-     * @param lsn LSN of the Checkpoint log record.
+     * Stage a checkpoint after appending its consecutive begin and end records.
+     * The caller must exclude other inserts through registration and flush
+     * through the end LSN before starting another checkpoint. A covering flush
+     * forces the records and control files before advancing the live checkpoint
+     * and archive retention limit, even if the records were already durable.
+     *
+     * @param lsn LSN of the checkpoint begin record
+     * @param oldestInterestingLsn earliest LSN needed for recovery
      */
     void setCheckpointLsn(Lsn lsn, Lsn oldestInterestingLsn);
 

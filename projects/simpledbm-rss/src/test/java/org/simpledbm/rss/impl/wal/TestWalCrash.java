@@ -132,6 +132,11 @@ public class TestWalCrash extends BaseTestCase {
             // The records are already durable. Both control copies still
             // need forcing and a failed control update must remain pending.
             failForce(storage, log, end, "ctl.1");
+            assertTrue(log.getCheckpointLsn().isNull());
+            assertTrue(log.getOldestInterestingLsn().isNull());
+            // The first copy can already select the new pair on restart.
+            // Its records must be complete even though the caller saw failure.
+            checkCheckpoint(storage.crashImage(Mode.BUFFERED), begin, end, begin);
             int beforeRetry = storage.history().size();
             // A reentrant retry on the same thread hides a leaked lock.
             flushOnWorker(log, end);
@@ -158,6 +163,96 @@ public class TestWalCrash extends BaseTestCase {
             assertEquals(end, recovered.getDurableLsn());
         } finally {
             recovered.shutdown();
+        }
+    }
+
+    private void checkCheckpoint(CrashStorage image, Lsn begin, Lsn end, Lsn oldest) {
+        LogManager recovered = open(image);
+        try {
+            assertEquals(begin, recovered.getCheckpointLsn());
+            assertEquals(oldest, recovered.getOldestInterestingLsn());
+            assertEquals(oldest, recovered.read(oldest).getLsn());
+            LogReader reader = recovered.getForwardScanningReader(begin);
+            try {
+                assertEquals(begin, reader.getNext().getLsn());
+                assertEquals(end, reader.getNext().getLsn());
+            } finally {
+                reader.close();
+            }
+        } finally {
+            recovered.shutdown();
+        }
+    }
+
+    public void testCheckpointEndForceFailsAcrossSwitch() throws Exception {
+        properties.setProperty("log.group.files", "2");
+        CrashStorage storage = formattedLog(Mode.BUFFERED);
+        LogManager log = open(storage);
+        try {
+            Lsn oldBegin = append(log, 1);
+            Lsn oldEnd = log.insert(new byte[] {1}, 1);
+            log.setCheckpointLsn(oldBegin, oldBegin);
+            log.flush(oldEnd);
+            Lsn begin = append(log, 2);
+            log.flush(begin);
+            Lsn end = append(log, 3);
+            log.setCheckpointLsn(begin, begin);
+            // Reuse slot 0. Allow its new header but lose the end record.
+            // With only two slots the archive for file 1 must now exist.
+            failForce(storage, log, end, "./a.0", 2);
+            assertTrue(storage.exists("./1.log"));
+            checkCheckpoint(storage.crashImage(Mode.BUFFERED), oldBegin, oldEnd, oldBegin);
+            var cleaner = new LogManagerImpl.ArchiveCleaner((LogManagerImpl) log);
+            cleaner.run();
+            assertTrue("Deleted previous checkpoint", storage.exists("./1.log"));
+            assertEquals(oldBegin, log.getCheckpointLsn());
+            assertEquals(oldBegin, log.getOldestInterestingLsn());
+            flushOnWorker(log, end);
+            assertEquals(begin, log.getCheckpointLsn());
+            assertEquals(begin, log.getOldestInterestingLsn());
+            cleaner.run();
+            assertFalse(storage.exists("./1.log"));
+            checkCheckpoint(storage.crashImage(Mode.BUFFERED), begin, end, begin);
+        } finally {
+            log.shutdown();
+        }
+    }
+
+    public void testCheckpointRetainsOlderRecoveryFile() {
+        properties.setProperty("log.group.files", "2");
+        CrashStorage storage = formattedLog(Mode.BUFFERED);
+        LogManager log = open(storage);
+        try {
+            Lsn oldest = append(log, 1);
+            Lsn begin = append(log, 2);
+            Lsn end = append(log, 3);
+            log.setCheckpointLsn(begin, oldest);
+            log.flush();
+            new LogManagerImpl.ArchiveCleaner((LogManagerImpl) log).run();
+            assertTrue(storage.exists("./1.log"));
+            checkCheckpoint(storage.crashImage(Mode.BUFFERED), begin, end, oldest);
+        } finally {
+            log.shutdown();
+        }
+    }
+
+    public void testShortFlushCannotPublishPendingCheckpoint() {
+        properties.setProperty("log.disableFlushRequests", "true");
+        CrashStorage storage = formattedLog(Mode.BUFFERED);
+        LogManager log = open(storage);
+        try {
+            Lsn oldest = log.insert(new byte[] {1}, 1);
+            Lsn begin = log.insert(new byte[] {2}, 1);
+            Lsn end = log.insert(new byte[] {3}, 1);
+            log.setCheckpointLsn(begin, oldest);
+            log.flush(begin);
+            assertEquals(begin, log.getDurableLsn());
+            assertTrue(log.getCheckpointLsn().isNull());
+            assertTrue(log.getOldestInterestingLsn().isNull());
+            log.flush(end);
+            checkCheckpoint(storage.crashImage(Mode.BUFFERED), begin, end, oldest);
+        } finally {
+            log.shutdown();
         }
     }
 

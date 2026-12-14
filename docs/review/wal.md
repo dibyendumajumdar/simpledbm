@@ -1,6 +1,6 @@
 # Write-ahead log review
 
-[Review plan](REVIEW-PLAN.md) | [Consolidated requirements](WAL-REQUIREMENTS.md) | 13 December 2026
+[Review plan](REVIEW-PLAN.md) | [Consolidated requirements](WAL-REQUIREMENTS.md) | 14 December 2026
 
 ## Boundary
 
@@ -58,7 +58,7 @@ checkpoint captures it.
 ## Existing switch protocol
 
 [Crash-safe file switching](WAL-SWITCH.md) describes the ordering and the
-remaining checkpoint and storage questions.
+remaining storage questions.
 
 In [LogManagerImpl](../../projects/simpledbm-rss/src/main/java/org/simpledbm/rss/impl/wal/LogManagerImpl.java),
 `insert` assigns LSNs and inserts an end marker when the next record will
@@ -78,7 +78,7 @@ also makes flush progress depend on the archive worker when the pool fills.
 ## Risks to reproduce
 
 [Storage fault tests](#storage-fault-tests) reproduced WAL-001, WAL-002,
-WAL-003 and WAL-004. The table distinguishes
+WAL-003, WAL-004 and WAL-006. The table distinguishes
 implemented fixes from scenarios still to investigate.
 
 | ID | Priority | Evidence and proposed test |
@@ -88,7 +88,7 @@ implemented fixes from scenarios still to investigate.
 | WAL-003 | Fixed | [Force data and control files](#wal-003-force-data-and-control-files). Buffered storage lost acknowledged records and could lose the initial control files. |
 | WAL-004 | Read failure fixed | [Recovery at a file boundary](#recovery-at-a-file-boundary). Failed reads now stop startup before any control rewrite. Some damage beyond the persisted prefix remains ambiguous in version 1. |
 | WAL-005 | High | With `log.disableFlushRequests=true` and a clean anchor, dirty-page eviction can bypass the requested WAL force. Use a storage double to check whether a data page can reach persistent storage before its log record. |
-| WAL-006 | High | The transaction manager calls `setCheckpointLsn(begin, lowWaterMark)` before `flush(end)`. This updates the live anchor seen by the cleaner. A switch can also persist the anchor. Force rollover between begin and end, pause before forcing the end and run cleanup. Crash after the anchor write. Verify that restart can still select a complete checkpoint and read all required older records. |
+| WAL-006 | Fixed | [Publish only complete checkpoints](#wal-006-publish-only-complete-checkpoints). Keep the previous recovery range until the end record and all control copies have been forced. |
 | WAL-007 | Fixed | [Record framing](#recovery-at-a-file-boundary). Reject empty payloads and invalid ranges before insertion. Read existing records independently of the append buffer size. |
 | WAL-008 | High | FSM header, map and raw page format handlers call `pageFactory.store` directly. Trace normal creation and extension separately from restart. Check that the associated log record is durable before a page can persist, or demonstrate why an interrupted format is safe. |
 | WAL-009 | Medium | `LogFactoryImpl.LogMgrParms.setDefaults` supplies 60,000 to a scheduler using seconds, while the stored anchor field is 6. The factory also computes the default buffer count before parsing the group file count. Capture scheduler arguments and pool occupancy with defaults and overrides. Decide intended defaults before changing behaviour. |
@@ -155,6 +155,44 @@ mvn -B -o -f build/pom.xml -pl :simpledbm-rss -am "-Dtest=TestWalCrash" "-Dsuref
 | --- | --- | --- |
 | WAL-001 | Take the synchronous image at the paused header write. The control files already select the successor. | Restart rejects the old header of `./a.1` with `SIMPLEDBM-ERW00013`. Even the previously acknowledged first record is inaccessible through normal startup. |
 | WAL-003 | Start from a synchronously formatted log, reopen with buffered writes, append three bytes and flush through `(1, 17)`. | The manager reports `(1, 17)` durable. Restart returns `(0, 0)`. No switch or archive work is required to lose this record. |
+
+## WAL-006 Publish only complete checkpoints
+
+On `af817353`, a switch between checkpoint begin B and end E wrote B to
+the control files before E reached disk. Losing the force of E made
+restart select (2,17) instead of the complete checkpoint at (1,17).
+The cleaner could also delete file 1 as soon as the setter advanced the
+oldest interesting LSN, even before the flush started.
+
+The [transaction manager](tx.md#checkpoint-record-ordering) excludes
+other inserts while it appends B and E and registers the checkpoint.
+The WAL captures the last inserted LSN at registration. It keeps this
+target, B and the recovery low water mark together in memory. Switch
+and archive snapshots continue to use the published pair.
+
+A flush checks the durable record position against the target, including
+when another flush already forced E. Under the control writer lock it
+encodes the proposed pair, forces each control copy and then installs
+both values under the anchor lock. A failure leaves the previous live
+pair and the pending request available for retry. If only the first copy
+reached disk, version 1 restart may already select the new checkpoint.
+Both records are then durable and the older history is still available.
+
+For a native port, keep the three pending LSNs by value under the control
+writer lock. Only the presence flag needs an atomic read outside that
+lock. The flusher owns the encoded bytes until all writes complete.
+The anchor lock is released during I/O. No disk fields were added.
+
+`TestWalCrash` checks a failed end force across a two-slot switch, cleanup
+before and after retry, a short flush with explicit requests disabled,
+a recovery file older than B, and failure of the second control force
+after E was already durable. These cases cover checkpoint retention.
+Pinning history for independent readers remains a separate requirement.
+
+All 31 crash tests passed 20 consecutive runs with assertions enabled
+and two active processors on JDK 25. Maven passed 9 common and 281 RSS
+tests. Windows denied symbolic link creation, so the storage test
+skipped that check internally.
 
 ## WAL-001 Prepare the successor before publication
 

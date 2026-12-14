@@ -354,14 +354,9 @@ public final class LogManagerImpl implements LogManager {
      */
     private volatile boolean stopped;
 
-    /**
-     * LogAnchor is normally written out only during logSwitches, or log
-     * archives. If a client wants the log anchor to be written out for some
-     * other reason, such as when the checkpointLsn is updated, then this flag
-     * should be set to true. This will cause the LogAnchor to be written out at
-     * the next flush event.
-     */
-    private volatile boolean anchorDirty;
+    // Only a flush covering the complete checkpoint may publish this pair.
+    private record PendingCheckpoint(Lsn begin, Lsn oldest, Lsn through) {}
+    private volatile PendingCheckpoint pendingCheckpoint;
 
     /**
      * The StorageFactory that will be used to create/open log files and control
@@ -677,7 +672,7 @@ public final class LogManagerImpl implements LogManager {
      */
     public final void flush(Lsn upto) {
         assertIsOpen();
-        if (!getDisableExplicitFlushRequests() || anchorDirty || upto == null) {
+        if (!getDisableExplicitFlushRequests() || pendingCheckpoint != null || upto == null) {
             handleFlushRequest(new FlushRequest(upto));
         }
     }
@@ -836,32 +831,18 @@ public final class LogManagerImpl implements LogManager {
         return lsn;
     }
 
-    final void setCheckpointLsn(Lsn lsn) {
-        anchorWriteLock.lock();
-        try {
-            anchorLock.lock();
-            try {
-                anchor.checkpointLsn = new Lsn(lsn);
-                anchorDirty = true;
-            } finally {
-                anchorLock.unlock();
-            }
-        } finally {
-            anchorWriteLock.unlock();
-        }
-    }
-
-    /* (non-Javadoc)
-     * @see org.simpledbm.rss.api.wal.LogManager#setCheckpointLsn(org.simpledbm.rss.api.wal.Lsn, org.simpledbm.rss.api.wal.Lsn)
-     */
+    @Override
     public final void setCheckpointLsn(Lsn lsn, Lsn oldestInterestingLsn) {
         anchorWriteLock.lock();
         try {
             anchorLock.lock();
             try {
-                anchor.checkpointLsn = new Lsn(lsn);
-                anchor.oldestInterestingLsn = new Lsn(oldestInterestingLsn);
-                anchorDirty = true;
+                // The transaction manager still holds its exclusive latch,
+                // so the last insert is the checkpoint end record.
+                pendingCheckpoint = new PendingCheckpoint(
+                        java.util.Objects.requireNonNull(lsn),
+                        java.util.Objects.requireNonNull(oldestInterestingLsn),
+                        anchor.maxLsn);
             } finally {
                 anchorLock.unlock();
             }
@@ -1132,7 +1113,6 @@ public final class LogManagerImpl implements LogManager {
 
         errored = false;
         started = false;
-        anchorDirty = false;
     }
 
     /**
@@ -1236,7 +1216,6 @@ public final class LogManagerImpl implements LogManager {
         for (i = 0; i < anchor.n_CtlFiles; i++) {
             updateLogAnchor(ctlFiles[i], bb);
         }
-        anchorDirty = false;
     }
 
     /**
@@ -1527,7 +1506,7 @@ public final class LogManagerImpl implements LogManager {
             anchorLock.lock();
             try {
                 bb = ByteBuffer.allocate(anchor.getStoredLength());
-                anchor.store(bb, next, index);
+                anchor.store(bb, next, index, null);
                 bb.flip();
             } finally {
                 anchorLock.unlock();
@@ -1642,10 +1621,9 @@ public final class LogManagerImpl implements LogManager {
      * If the log buffer being processed is not the current one, then it is
      * freed after all records contained in it have been written out.
      * <p>
-     * After all the log records have been written out, the {@link #anchorDirty}
-     * flag is checked. If this has been set, then the Log Control files are
-     * updated. This means that a log flush does not always update the control
-     * files. Hence, if there is a system crash, the control files may not
+     * Publish a pending checkpoint only when its end record is durable.
+     * An ordinary flush need not update the control files. After a crash,
+     * these files may not
      * correctly point to the real end of log. To overcome this problem, at
      * restart the Log is scanned from the point recorded in the control file,
      * and the real end of the Log is located. This is a good compromise because
@@ -1743,25 +1721,41 @@ public final class LogManagerImpl implements LogManager {
             iorequests.clear();
         }
 
-        if (anchorDirty) {
-            anchorWriteLock.lock();
+        if (pendingCheckpoint != null) {
+            publishCheckpoint();
+        }
+    }
+
+    private void publishCheckpoint() {
+        anchorWriteLock.lock();
+        try {
+            assertIsOpen();
+            PendingCheckpoint checkpoint = pendingCheckpoint;
+            ByteBuffer bb;
+            anchorLock.lock();
             try {
-                assertIsOpen();
-                if (anchorDirty) {
-                    ByteBuffer bb;
-                    anchorLock.lock();
-                    try {
-                        bb = ByteBuffer.allocate(anchor.getStoredLength());
-                        anchor.store(bb);
-                        bb.flip();
-                    } finally {
-                        anchorLock.unlock();
-                    }
-                    updateLogAnchors(bb);
+                if (anchor.durableLsn.compareTo(checkpoint.through()) < 0) {
+                    return;
                 }
+                bb = ByteBuffer.allocate(anchor.getStoredLength());
+                anchor.store(bb, anchor.currentLogFile, anchor.currentLogIndex, checkpoint);
+                bb.flip();
             } finally {
-                anchorWriteLock.unlock();
+                anchorLock.unlock();
             }
+            // Keep the previous recovery range visible to the cleaner until
+            // every control copy has been forced. On failure a flush can retry.
+            updateLogAnchors(bb);
+            anchorLock.lock();
+            try {
+                anchor.checkpointLsn = checkpoint.begin();
+                anchor.oldestInterestingLsn = checkpoint.oldest();
+                pendingCheckpoint = null;
+            } finally {
+                anchorLock.unlock();
+            }
+        } finally {
+            anchorWriteLock.unlock();
         }
     }
 
@@ -2836,11 +2830,12 @@ public final class LogManagerImpl implements LogManager {
         }
 
         public void store(ByteBuffer bb) {
-            store(bb, currentLogFile, currentLogIndex);
+            store(bb, currentLogFile, currentLogIndex, null);
         }
 
-        // Encode a proposed switch without changing the live slot table.
-        private void store(ByteBuffer bb, short slot, int index) {
+        // Encode a proposed switch or checkpoint without changing the live anchor.
+        private void store(ByteBuffer bb, short slot, int index,
+                PendingCheckpoint checkpoint) {
             boolean switching = index != currentLogIndex;
             int i;
             bb.put(LOG_ANCHOR_MAGIC);
@@ -2882,8 +2877,8 @@ public final class LogManagerImpl implements LogManager {
             maxLsn.store(bb);
             durableLsn.store(bb);
             durableCurrentLsn.store(bb);
-            checkpointLsn.store(bb);
-            oldestInterestingLsn.store(bb);
+            (checkpoint == null ? checkpointLsn : checkpoint.begin()).store(bb);
+            (checkpoint == null ? oldestInterestingLsn : checkpoint.oldest()).store(bb);
             bb.putInt(maxBuffers);
             bb.putInt(logFlushInterval);
         }

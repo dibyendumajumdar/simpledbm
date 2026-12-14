@@ -149,10 +149,10 @@ early history expires before changing that behaviour.
 [TransactionManagerImpl](../../projects/simpledbm-rss/src/main/java/org/simpledbm/rss/impl/tx/TransactionManagerImpl.java)
 appends checkpoint begin B and end E, then calls
 `setCheckpointLsn(B, L)` followed by `flush(E)`. The setter supplies
-no end LSN. Keep the payload opaque and make the dependency on E
-explicit in the design. For example, the existing caller excludes other
-transaction log inserts while appending the pair, so the WAL could
-capture the published position at registration as a conservative target.
+no end LSN. [WAL-006](wal.md#wal-006-publish-only-complete-checkpoints) captures
+the last inserted LSN at registration without interpreting the payload.
+The transaction manager excludes concurrent inserts, including container
+opens, through registration so the captured position is E.
 
 1. Compute L as the minimum of B, each live transaction's first non-null
    LSN and each relevant page's real recovery LSN. Include pinned pages
@@ -168,11 +168,10 @@ capture the published position at registration as a conservative target.
    publication must leave a complete selectable checkpoint and its history.
    Never interpret a damaged existing database as a fresh empty log.
 
-The checkpoint getters must describe a consistent selection for
-recovery and cleanup. The current implementation exposes pending values
-immediately. Decide whether to stage them privately or maintain a
-separate durable selection for the cleaner. Test both a failed force
-and an interrupted control-file update.
+The checkpoint getters expose the published selection. A failed end
+force or interrupted control update leaves both pending values private
+and available for retry. If the first control copy was forced before
+the interruption, restart can already select the new, complete pair.
 
 ### R7. Switching, restart and shutdown
 

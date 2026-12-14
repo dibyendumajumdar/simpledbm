@@ -1386,6 +1386,47 @@ public class TestTransactionManager2 extends BaseTestCase {
         }
     }
 
+    public void testContainerOpenExcludesCheckpoint() throws Exception {
+        Properties p = restartProperties();
+        try (RestartStore db = new RestartStore(p, true)) {
+            CountDownLatch serializing = new CountDownLatch(1);
+            CountDownLatch resume = new CountDownLatch(1);
+            BitMgrLogOpenContainer open = new BitMgrLogOpenContainer(
+                    OneBitMgr.moduleId, TYPE_BITMGRLOGOPENCONTAINER) {
+                @Override
+                public void store(ByteBuffer bb) {
+                    super.store(bb);
+                    serializing.countDown();
+                    try {
+                        assertTrue(resume.await(5, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(e);
+                    }
+                }
+            };
+            open.setContainerId(2);
+            open.setName("second");
+            FutureTask<Lsn> insert = new FutureTask<>(
+                    () -> db.manager.logNonTransactionRelatedOperation(open));
+            Thread worker = Thread.ofPlatform().start(insert);
+            try {
+                assertTrue(serializing.await(5, TimeUnit.SECONDS));
+                if (db.manager.latch.tryExclusiveLock()) {
+                    db.manager.latch.unlockExclusive();
+                    fail("Checkpoint could overlap container-open logging");
+                }
+            } finally {
+                resume.countDown();
+                worker.join(5000);
+            }
+            assertEquals(insert.get(5, TimeUnit.SECONDS), db.wal.getMaxLsn());
+            db.manager.checkpoint();
+        } finally {
+            new FileStorageContainerFactory(platform, p).drop();
+        }
+    }
+
     public void testRestartOpenBeforePageUpdate() throws Exception {
         Properties p = restartProperties();
         try {
@@ -1417,6 +1458,7 @@ public class TestTransactionManager2 extends BaseTestCase {
         suite.addTest(new TestTransactionManager2("testTrxLocking"));
         suite.addTest(new TestTransactionManager2("testRestartPinnedPage"));
         suite.addTest(new TestTransactionManager2("testRestartPostCommitActions"));
+        suite.addTest(new TestTransactionManager2("testContainerOpenExcludesCheckpoint"));
         suite.addTest(new TestTransactionManager2("testRestartOpenBeforePageUpdate"));
         suite.addTest(new TestTransactionManager2("testRestartBeforeSetDirty"));
         return suite;
