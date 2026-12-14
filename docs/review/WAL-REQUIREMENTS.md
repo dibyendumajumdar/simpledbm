@@ -109,7 +109,9 @@ end markers must stay out of the logical stream.
   Before storing a page with a non-null LSN, ensure WAL durability through
   that LSN. A failed barrier must prevent the store and leave the page
   available for retry. Cover eviction, cleaning, shutdown and direct
-  format writes. Relaxing transaction acknowledgement cannot relax this
+  format writes. [WAL-008](wal.md#wal-008-force-the-log-before-format-writes)
+  preserves immediate writes to detect allocation failures during
+  creation and extension. Relaxing transaction acknowledgement cannot relax this
   barrier. [WAL-005](wal.md#wal-005-honour-explicit-flush-requests) treats the legacy
   `log.disableFlushRequests` option as a no-op and warns on true.
 - Preserve the current transaction protocol. A logged commit normally
@@ -218,7 +220,7 @@ provides the required guarantees.
 | --- | --- | --- |
 | Framing and reads, R1–R2 | Mutate input after return. Check empty log, invalid ranges, exact fit, one byte over, marker in a separate buffer, reopen with smaller buffers, and both scan directions across several switches. | `TestWalContract`, `TestLsn`, `TestLogManager`, WAL-007 |
 | Concurrent force, R2–R3 | Pause before force, append another batch, fill the pool and fail or complete I/O. Only satisfied waiters succeed. Reopen after each successful barrier. | WAL-003, WAL-009 |
-| Page ordering, R3–R4 | Stall or fail a force before eviction, cleaning and direct formatting. No dependent page can reach durable storage first, including with explicit flush suppression configured. | [BM-001](bm.md), [PM](pm.md), [FSM](fsm.md), WAL-005, WAL-008 |
+| Page ordering, R3–R4 | Stall or fail a force before eviction, cleaning and direct formatting. Test allocation errors and restart with a missing extent. No dependent page can reach durable storage first, including with explicit flush suppression configured. | [BM-001](bm.md), [PM](pm.md), [FSM](fsm.md), WAL-005, WAL-008 |
 | Transaction history, R4–R5 | Interleave transactions, rollback before force, switch between prepare and end, and restart during undo. Verify predecessor chains and deferred actions. Resolve prepare-only outcome in the transaction review. | [TX-002 and TX-003](tx.md), [container drop and ID reuse](fsm.md#container-recovery) |
 | Checkpoint, R5–R6 | Keep a long transaction and an older dirty page. Switch between B and E. Run cleanup before and after publication, including E already forced. Test pinned clean and dirty pages and redo with no dirty pages. | [BM-004 and BM-007](bm.md), [TX-001](tx.md), WAL-006 |
 | Partial writes, R4–R7 | Write selected siblings or maps, switch at allocation or link boundaries, and restart twice. Check keys, row bytes, slot reuse, allocation and compensation. | [B-tree restart](im.md#restart-coverage), [tuple restart](tuple.md#restart-coverage), [FSM extension](fsm.md) |

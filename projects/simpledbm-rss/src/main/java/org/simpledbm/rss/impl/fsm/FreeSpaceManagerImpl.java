@@ -101,6 +101,8 @@ public final class FreeSpaceManagerImpl extends BaseTransactionalModule
 
     final PageManager pageFactory;
 
+    private final LogManager logmgr;
+
     final BufferManager bufmgr;
 
     private final StorageManager storageManager;
@@ -180,6 +182,7 @@ public final class FreeSpaceManagerImpl extends BaseTransactionalModule
             LoggableFactory loggableFactory, TransactionManager trxmgr,
             TransactionalModuleRegistry moduleRegistry, Properties p) {
         this.pageFactory = pageFactory;
+        this.logmgr = logmgr;
         this.bufmgr = bufmgr;
         this.storageManager = storageManager;
         this.storageFactory = storageFactory;
@@ -289,6 +292,14 @@ public final class FreeSpaceManagerImpl extends BaseTransactionalModule
         return null;
     }
 
+    // Write during allocation so the caller can handle a failed page write.
+    // This path bypasses buffer writeback and must enforce WAL ordering itself.
+    private void storeFormattedPage(Page page, Lsn lsn) {
+        logmgr.flush(lsn);
+        page.setPageLsn(lsn);
+        pageFactory.store(page);
+    }
+
     @Override
     public final void redo(Page page, Redoable loggable) {
         if (loggable instanceof CreateContainer) {
@@ -315,11 +326,7 @@ public final class FreeSpaceManagerImpl extends BaseTransactionalModule
             hdrPage.setNumberOfSpaceMapPages(logrec.getNumberOfSpaceMapPages());
             hdrPage.setSpaceMapPageType(logrec.getSpaceMapPageType());
             hdrPage.setDataPageType(logrec.getDataPageType());
-            hdrPage.setPageLsn(logrec.getLsn());
-            /*
-             * Externalize the page immediately
-             */
-            pageFactory.store(hdrPage);
+            storeFormattedPage(hdrPage, logrec.getLsn());
         } else if (loggable instanceof UpdateHeaderPage) {
             HeaderPage hdrPage = (HeaderPage) page;
             UpdateHeaderPage logrec = (UpdateHeaderPage) loggable;
@@ -338,11 +345,7 @@ public final class FreeSpaceManagerImpl extends BaseTransactionalModule
             smpPage.init();
             smpPage.setFirstPageNumber(logrec.getFirstPageNumber());
             smpPage.setNextSpaceMapPage(logrec.getNextSpaceMapPage());
-            smpPage.setPageLsn(logrec.getLsn());
-            /*
-             * Externalize the page immediately
-             */
-            pageFactory.store(smpPage);
+            storeFormattedPage(smpPage, logrec.getLsn());
         } else if (loggable instanceof LinkSpaceMapPage) {
             SpaceMapPageImpl smpPage = (SpaceMapPageImpl) page;
             LinkSpaceMapPage logrec = (LinkSpaceMapPage) loggable;
@@ -367,8 +370,7 @@ public final class FreeSpaceManagerImpl extends BaseTransactionalModule
             // System.out.println("UNDO space map update: page number = " + logrec.pageNumber + ", value = " + logrec.spaceValue);
             smpPage.setSpaceBits(logrec.pageNumber, logrec.spaceValue);
         } else if (loggable instanceof FormatRawPage) {
-            page.setPageLsn(loggable.getLsn());
-            pageFactory.store(page);
+            storeFormattedPage(page, loggable.getLsn());
         }
     }
 

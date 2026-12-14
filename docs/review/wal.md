@@ -22,7 +22,7 @@ connects caller behaviour to the remaining WAL checks.
 | `pm`, `sp` | `Page` stores an eight-byte LSN in the page header. Slotted pages inherit it. | Round-trip the LSN through page I/O and compare by value after reopening. |
 | `BufferManagerImpl` | An update or exclusive fix can capture `getMaxLsn()` before the page changes. A page write calls `flush(pageLsn)` first. | Return a complete published record for the recovery starting point. A failed force must prevent the page write. |
 | `TransactionManagerImpl` | `doLogInsert` serialises a record and assigns the returned LSN. `BaseLoggable` stores previous-transaction and undo-next LSNs separately from the WAL's physical predecessor. | Interleave two transactions across rollover and follow both undo chains, including compensation records. |
-| `FreeSpaceManagerImpl` | Logs page changes via transactions and container opens via `logNonTransactionRelatedOperation`. The constructor accepts a log manager but does not use it directly. | Replay container opens before operations that need those containers. |
+| `FreeSpaceManagerImpl` | Logs page changes via transactions and container opens via `logNonTransactionRelatedOperation`. Forces each format record before storing its page. | Replay container opens before operations that need those containers. |
 | `BTreeIndexManagerImpl` | A structural change such as a split can stamp several pages with one LSN. | Persist only a subset of the pages, restart and repeat redo. Keep the [value comparison fix](im.md) and repeat the structural restart cases across file switches. |
 | `TupleManagerImpl` | Logs a redo-only map adjustment before the data page compensation record during undo. Scans recheck the slot after a lock wait even if the page LSN is unchanged. | Force rollover between the map adjustment and compensation append. Repeat the [tuple restart tests](tuple.md#restart-coverage) and verify payload, links and map entries. |
 | `DatabaseImpl` outside RSS | Table creation uses virtual page (0, 0) for logging. | Include table creation in integration tests. Avoid assuming every record corresponds to a distinct physical data page. |
@@ -90,7 +90,7 @@ implemented fixes from scenarios still to investigate.
 | WAL-005 | Fixed | [Honour explicit flush requests](#wal-005-honour-explicit-flush-requests). A legacy setting let dirty pages reach disk before their log records. |
 | WAL-006 | Fixed | [Publish only complete checkpoints](#wal-006-publish-only-complete-checkpoints). Keep the previous recovery range until the end record and all control copies have been forced. |
 | WAL-007 | Fixed | [Record framing](#recovery-at-a-file-boundary). Reject empty payloads and invalid ranges before insertion. Read existing records independently of the append buffer size. |
-| WAL-008 | High | FSM header, map and raw page format handlers call `pageFactory.store` directly. Trace normal creation and extension separately from restart. Check that the associated log record is durable before a page can persist, or demonstrate why an interrupted format is safe. |
+| WAL-008 | Fixed | [Force the log before format writes](#wal-008-force-the-log-before-format-writes). Preserve immediate allocation error reporting for header, map and data pages. |
 | WAL-009 | Medium | `LogFactoryImpl.LogMgrParms.setDefaults` supplies 60,000 to a scheduler using seconds, while the stored anchor field is 6. The factory also computes the default buffer count before parsing the group file count. Capture scheduler arguments and pool occupancy with defaults and overrides. Decide intended defaults before changing behaviour. |
 | WAL-010 | Fixed | [Repeated buffer scans](#wal-010-repeated-buffer-scans). Resume at the physical cursor in each buffer's ordered map. |
 
@@ -187,7 +187,22 @@ denied the required privilege.
 For a native port, propagate force errors to the buffer manager before
 starting the page write. Keep the dirty frame available for retry.
 The storage layer must honour the force. Buffered storage with
-`noforce` and direct FSM format writes (WAL-008) remain separate risks.
+`noforce` remains a separate risk.
+
+## WAL-008 Force the log before format writes
+
+On `218f11ba` the free space manager stored newly formatted pages
+directly while their log records could still be in memory. The buffer
+manager's WAL check happens too late for these writes. Deferring them
+until eviction or cleaning would delay allocation errors beyond the
+operation that requested the space.
+
+Keep each immediate write and call `flush(formatLsn)` first. A failed
+flush prevents the store. Both failures propagate to the caller. This
+can cost one WAL force per new page. A future batching scheme must
+preserve error reporting during allocation and protect the frames until
+the writes complete. The [FSM tests](fsm.md#immediate-page-formatting)
+cover ordering, failure, abort, retry and restart.
 
 ## WAL-010 Repeated buffer scans
 

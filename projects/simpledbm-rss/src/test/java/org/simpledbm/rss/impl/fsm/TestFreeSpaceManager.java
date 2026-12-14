@@ -33,7 +33,12 @@ package org.simpledbm.rss.impl.fsm;
 
 import static org.junit.Assert.assertThrows;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.Properties;
 
 import junit.framework.Test;
@@ -541,11 +546,132 @@ public class TestFreeSpaceManager extends BaseTestCase {
         platform = new PlatformImpl(new Properties());
     }
 
+    public void testFormatWriteFailureDuringCreate() throws Exception {
+        checkCreateFailure(false);
+    }
+
+    public void testFormatFlushFailureDuringCreate() throws Exception {
+        checkCreateFailure(true);
+    }
+
+    private void checkCreateFailure(boolean failFlush) throws Exception {
+        buffers = 24;
+        testPath = Files.createTempDirectory("rss-fsm-create").toString();
+        MyDB db = new MyDB(platform, true);
+        try {
+            db.failFlush = failFlush;
+            db.failPage = failFlush ? -1 : 3;
+            Transaction trx = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            try {
+                assertSame(failFlush ? db.flushFailure : db.writeFailure,
+                        assertThrows(IllegalStateException.class,
+                                () -> db.spacemgr.createContainer(trx, "small.dat", 1, 2, 8,
+                                        db.pageFactory.getRawPageType())));
+                assertEquals(failFlush ? 0L : 3L * db.pageFactory.getPageSize(),
+                        Files.size(Path.of(testPath, "small.dat")));
+            } finally {
+                trx.abort();
+            }
+            assertNull(db.storageManager.getInstance(1));
+            assertFalse(db.storageFactory.exists("small.dat"));
+        } finally {
+            db.shutdown();
+        }
+    }
+
+    public void testFormatWriteFailureDuringExtension() throws Exception {
+        buffers = 24;
+        MyDB db = createSmallContainer();
+        try {
+            // The second map is formatted after the new data pages.
+            db.failPage = 10;
+            Transaction trx = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            try {
+                assertSame(db.writeFailure, assertThrows(IllegalStateException.class,
+                        () -> db.spacemgr.extendContainer(trx, 1)));
+            } finally {
+                trx.abort();
+            }
+            var handle = db.bufmgr.fixShared(new PageId(1, 0), 0);
+            try {
+                var header = (FreeSpaceManagerImpl.HeaderPage) handle.getPage();
+                assertEquals(1, header.getNumberOfExtents());
+                assertEquals(1, header.getNumberOfSpaceMapPages());
+                assertEquals(1, header.getLastSpaceMapPage());
+            } finally {
+                handle.unfix();
+            }
+            db.failPage = -1;
+            Transaction retry = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            db.spacemgr.extendContainer(retry, 1);
+            // Later pages already grew the file on the failed attempt.
+            // Read the map itself before commit or buffer writeback.
+            var map = (FreeSpaceManagerImpl.SpaceMapPageImpl)
+                    db.pageFactory.retrieve(new PageId(1, 10));
+            assertEquals(10, map.getFirstPageNumber());
+            retry.commit();
+        } finally {
+            db.shutdown();
+        }
+    }
+
+    public void testRestartWithMissingExtension() throws Exception {
+        buffers = 24;
+        MyDB db = createSmallContainer();
+        long extentBytes = 8L * db.pageFactory.getPageSize();
+        Path file = Path.of(testPath, "small.dat");
+        try {
+            db.bufmgr.writeBuffers();
+            Transaction trx = db.trxmgr.begin(IsolationMode.SERIALIZABLE);
+            db.spacemgr.extendContainer(trx, 1);
+            assertEquals(2 * extentBytes, Files.size(file));
+            trx.commit();
+            ((TransactionManagerImpl) db.trxmgr).checkpoint();
+        } finally {
+            discardCache(db);
+        }
+        // Simulate loss of the new extent after the WAL has survived.
+        try (FileChannel channel = FileChannel.open(file, StandardOpenOption.WRITE)) {
+            channel.truncate(extentBytes);
+        }
+        MyDB firstRestart = new MyDB(platform, false);
+        try {
+            assertEquals(2 * extentBytes, Files.size(file));
+        } finally {
+            discardCache(firstRestart);
+        }
+        MyDB reopened = new MyDB(platform, false);
+        try {
+            reopened.bufmgr.writeBuffers();
+            var header = (FreeSpaceManagerImpl.HeaderPage)
+                    reopened.pageFactory.retrieve(new PageId(1, 0));
+            assertEquals(2, header.getNumberOfExtents());
+            var first = (FreeSpaceManagerImpl.SpaceMapPageImpl)
+                    reopened.pageFactory.retrieve(new PageId(1, 1));
+            assertEquals(10, first.getNextSpaceMapPage());
+            for (int i = 8; i < 16; i++) {
+                Page page = reopened.pageFactory.retrieve(new PageId(1, i));
+                assertFalse(page.getPageLsn().isNull());
+                if (i == 10) {
+                    var map = (FreeSpaceManagerImpl.SpaceMapPageImpl) page;
+                    assertEquals(10, map.getFirstPageNumber());
+                    assertEquals(map.fullValue(), map.getSpaceBits(10));
+                } else {
+                    assertEquals(reopened.pageFactory.getRawPageType(), page.getType());
+                }
+            }
+        } finally {
+            reopened.shutdown();
+        }
+    }
+
     public void testRestartWithCheckpointedCreate() throws Exception {
         buffers = 24;
         MyDB db = createSmallContainer();
         try {
             ((TransactionManagerImpl) db.trxmgr).checkpoint();
+            assertEquals(8L * db.pageFactory.getPageSize(),
+                    Files.size(Path.of(testPath, "small.dat")));
         } finally {
             discardCache(db);
         }
@@ -661,6 +787,37 @@ public class TestFreeSpaceManager extends BaseTestCase {
         final TransactionalModuleRegistry moduleRegistry;
         final TransactionManager trxmgr;
         final FreeSpaceManagerImpl spacemgr;
+        int failPage = -1;
+        final IllegalStateException writeFailure = new IllegalStateException("Format write failed");
+
+        boolean failFlush;
+        final IllegalStateException flushFailure = new IllegalStateException("Format flush failed");
+
+        // Observe just the FSM's direct writes and forces. Buffer writeback
+        // and transaction processing still use the underlying managers.
+        private <T> T observeFormats(Class<T> api, T target) {
+            return api.cast(Proxy.newProxyInstance(api.getClassLoader(),
+                    new Class<?>[] {api}, (proxy, method, args) -> {
+                        if (failFlush && method.getName().equals("flush")) {
+                            throw flushFailure;
+                        }
+                        if (method.getName().equals("store")) {
+                            Page page = (Page) args[0];
+                            Lsn lsn = page.getPageLsn();
+                            assertFalse(lsn.isNull());
+                            assertTrue("WAL behind " + page.getPageId(),
+                                    logmgr.getDurableLsn().compareTo(lsn) >= 0);
+                            if (page.getPageId().getPageNumber() == failPage) {
+                                throw writeFailure;
+                            }
+                        }
+                        try {
+                            return method.invoke(target, args);
+                        } catch (InvocationTargetException e) {
+                            throw e.getCause();
+                        }
+                    }));
+        }
 
         MyDB(Platform platform, boolean create) throws Exception {
 
@@ -673,7 +830,7 @@ public class TestFreeSpaceManager extends BaseTestCase {
             properties.setProperty("log.file.size", "16384");
             properties.setProperty("log.buffer.size", "16384");
             properties.setProperty("log.buffer.limit", "4");
-            properties.setProperty("log.flush.interval", "5");
+            properties.setProperty("log.flush.interval", "3600");
             properties.setProperty("logging.properties.file",
                     "classpath:simpledbm.logging.properties");
             properties.setProperty("logging.properties.type", "log4j");
@@ -710,7 +867,8 @@ public class TestFreeSpaceManager extends BaseTestCase {
                     loggableFactory, latchFactory, objectFactory,
                     moduleRegistry, properties);
             spacemgr = new FreeSpaceManagerImpl(platform, objectFactory,
-                    pageFactory, logmgr, bufmgr, storageManager,
+                    observeFormats(PageManager.class, pageFactory),
+                    observeFormats(LogManager.class, logmgr), bufmgr, storageManager,
                     storageFactory, loggableFactory, trxmgr, moduleRegistry,
                     properties);
 
@@ -768,6 +926,10 @@ public class TestFreeSpaceManager extends BaseTestCase {
         suite.addTest(new TestFreeSpaceManager("testRestartAfterPhysicalDrop"));
         suite.addTest(new TestFreeSpaceManager("testRestartAfterLoggedDrop"));
         suite.addTest(new TestFreeSpaceManager("testRestartWithReusedId"));
+        suite.addTest(new TestFreeSpaceManager("testFormatFlushFailureDuringCreate"));
+        suite.addTest(new TestFreeSpaceManager("testFormatWriteFailureDuringCreate"));
+        suite.addTest(new TestFreeSpaceManager("testFormatWriteFailureDuringExtension"));
+        suite.addTest(new TestFreeSpaceManager("testRestartWithMissingExtension"));
         suite.addTest(new TestFreeSpaceManager("testRestartWithCheckpointedCreate"));
         suite.addTest(new TestFreeSpaceManager("testMapCreationWithResidentExtent"));
         return suite;

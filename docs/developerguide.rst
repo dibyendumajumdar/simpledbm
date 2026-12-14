@@ -2672,6 +2672,14 @@ A subsequent map occupies the first page of its own range. Extension
 formats that page as a map and marks it full. All other new pages use
 the container's data page type.
 
+Creation and extension write each newly formatted page immediately so
+the caller can handle allocation errors during the operation. Before
+each write, the free space manager flushes the log through the format
+record's LSN. A failed log flush prevents that page write. A failed
+write propagates to the caller. Aborting creation removes the partial
+container. An interrupted extension can leave physical pages beyond
+the logical extent count in the header.
+
 To extend the container, hold at least a shared lock on its ID and call
 ``spacemgr.extendContainer(trx, 1)`` without holding a space map latch.
 A completed extension is a nested top action. It survives rollback of

@@ -72,15 +72,49 @@ It also skips pre-checkpoint creation of an already open container.
 `testRestartWithReusedId` checks that a newer creation with the same ID
 and a different filename survives. See [TX-002 and TX-003](tx.md).
 
+## Immediate page formatting
+
+[WAL-008](wal.md#wal-008-force-the-log-before-format-writes) preserves
+immediate writes during creation and extension so that allocation and
+write failures reach the caller while it can still abort. Header, map
+and data page formats bypass normal buffer writeback. Each now flushes
+the WAL through the format LSN before stamping and storing the page.
+Recovery uses the same handlers and the same ordering.
+
+The caller owns the exclusive fix through the force and store, releases
+it on either failure and retains the existing dirty-page protocol on
+success. A native port must preserve this lifetime and propagate both
+errors. Physical writes already issued can survive an abort. During
+extension the header publishes the new logical extent only after all
+new pages have been formatted.
+
+The test fixture checks the durable LSN at each direct store and can
+fail the flush or store at the manager boundary. The underlying WAL
+and page manager use real files.
+
+- `testFormatFlushFailureDuringCreate` fails the first format flush and
+  verifies that the container remains empty.
+- `testFormatWriteFailureDuringCreate` fails page 3 after three successful
+  writes. Both creation tests abort and verify removal of the file and
+  registration.
+- `testFormatWriteFailureDuringExtension` fails the new map after the
+  data pages. Abort leaves the previous extent count, map count and last
+  map intact. A new transaction retries the extension and reads the
+  replacement map directly from disk before commit.
+- `testRestartWithMissingExtension` truncates a closed test file to its
+  original extent after commit and checkpoint. Restart restores the
+  physical extent. A second restart checks the header, map linkage,
+  reservation and data page types after buffer writeback.
+
 ## Verification
 
 All ten original tests passed before changes. The expanded
 [suite](../../projects/simpledbm-rss/src/test/java/org/simpledbm/rss/impl/fsm/TestFreeSpaceManager.java)
-has 21 tests. Restart tests discard the cache without a final checkpoint
-and use a real file-backed WAL with normal log shutdown. They simulate
+has 25 tests. Restart tests discard the cache without a shutdown
+checkpoint and use a real file-backed WAL with normal log shutdown. They simulate
 loss of memory, with no torn writes or physical power loss.
 
-The isolated JDK 25 build passed 193 RSS and nine common tests.
+The isolated JDK 25 build after WAL-008 passed 288 RSS and nine common tests.
 Windows denied symbolic link creation, so the storage suite skipped
 that check internally.
 
@@ -90,9 +124,7 @@ mvn -B -o -f build/pom.xml -pl :simpledbm-rss -am test
 
 ## Remaining checks and portability
 
-- The format handlers write pages directly through the page manager.
-  Verify physical WAL ordering for these writes and failure during
-  extension in the WAL review. Test recovery of existing logs produced
+- Test interruption inside the nested top action and recovery of existing logs produced
   by the earlier double-format path. The fixes preserve record layouts
   and cannot repair incorrect before images in existing WAL records.
 - The [tuple review](tuple.md) covers a repeated candidate with an
