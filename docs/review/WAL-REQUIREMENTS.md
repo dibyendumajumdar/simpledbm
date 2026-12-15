@@ -94,7 +94,10 @@ end markers must stay out of the logical stream.
   for A and B on success. C waits until its own bytes are covered.
   Continuous appends must not postpone an earlier request indefinitely.
 - Make progress on periodic deadlines, buffer pressure and explicit
-  requests. A caller can hold page latches or the transaction manager's
+  requests. [WAL-009](wal.md#wal-009-flush-interval-and-buffer-threshold)
+  gives the current writer a six-second default delay and a default
+  flush threshold of ten buffers per file in one group. A caller can
+  hold page latches or the transaction manager's
   shared latch while waiting. The writer must finish without acquiring
   those latches or waiting for the caller to free a buffer.
 - A completed write may still be volatile. Include required file contents,
@@ -234,7 +237,7 @@ provides the required guarantees.
 | How should files switch? | Compare the current circular pool with [stable logical files and background preparation](wal.md#candidate-design). | Measure switch latency, reserve exhaustion and disk use. Define how partially used legacy logs reopen before any layout change. |
 | Must one record span files? | Allow a single logical record to cross memory buffers first. Preserve the current disk framing initially. | Measure checkpoint, tuple and structural record sizes and wasted tails. Disk spanning needs a compatible format, fragment checksums, reverse traversal, retention and partial-tail recovery. |
 | Which copies are required? | Preserve configured local copies and fail a durability request if a required copy fails. | Specify degraded operation, control-copy selection, repair, supported storage modes and behaviour on disk exhaustion. |
-| Is relaxed commit needed? | Keep page and checkpoint barriers mandatory. Keep both transaction barriers until the prepare-only case is resolved. | Any future relaxed commit policy needs its own explicit setting and recovery tests. Resolve the default interval discrepancy in WAL-009. |
+| Is relaxed commit needed? | Keep page and checkpoint barriers mandatory. Keep both transaction barriers until the prepare-only case is resolved. | Any future relaxed commit policy needs its own explicit setting and recovery tests. |
 | Is historical export or replication needed? | Defer both. Keep required local history independent of optional consumers. | Specify backup horizon, lag budget, resynchronisation and whether a remote acknowledgement means receipt, force or apply. |
 | How long can readers retain files? | Protect active reads and recovery. | Define snapshot versus live scan behaviour, expired starts, abandoned readers, disk budgets and cancellation. |
 

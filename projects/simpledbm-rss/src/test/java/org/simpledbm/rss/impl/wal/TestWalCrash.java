@@ -38,9 +38,13 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
+import org.simpledbm.common.api.thread.Scheduler;
+import org.simpledbm.common.impl.platform.PlatformImpl;
 import org.simpledbm.common.impl.registry.ObjectRegistryImpl;
+import org.simpledbm.common.impl.thread.SimpleScheduler;
 import org.simpledbm.junit.BaseTestCase;
 import org.simpledbm.rss.api.pm.PageId;
 import org.simpledbm.rss.api.st.StorageContainer;
@@ -60,6 +64,115 @@ import static org.junit.Assert.assertThrows;
 
 public class TestWalCrash extends BaseTestCase {
     private final Properties properties = new Properties();
+
+    public void testDefaultFlushSchedule() {
+        checkSchedule(6);
+    }
+
+    public void testExplicitFlushSchedule() {
+        properties.setProperty("log.flush.interval", "37");
+        checkSchedule(37);
+    }
+
+    private void checkSchedule(int seconds) {
+        record Schedule(Runnable task, long initial, long delay, TimeUnit unit) {}
+        var schedules = new ArrayList<Schedule>();
+        var recorder = new SimpleScheduler(properties) {
+            @Override
+            public ScheduledFuture<?> scheduleWithFixedDelay(Priority priority,
+                    Runnable command, long initial, long delay, TimeUnit unit) {
+                schedules.add(new Schedule(command, initial, delay, unit));
+                // Keep the tasks dormant until the test runs the writer.
+                return super.scheduleWithFixedDelay(priority, command, 1, 1, TimeUnit.DAYS);
+            }
+        };
+        var owner = new PlatformImpl(properties) {
+            @Override
+            public Scheduler getScheduler() {
+                return recorder;
+            }
+        };
+        try {
+            var factory = new LogFactoryImpl(owner, new CrashStorage(Mode.BUFFERED), properties);
+            factory.createLog();
+            LogManager log = factory.getLog();
+            log.start();
+            try {
+                assertEquals(2, schedules.size());
+                assertTrue(schedules.get(0).task() instanceof LogManagerImpl.LogWriter);
+                assertTrue(schedules.get(1).task() instanceof LogManagerImpl.ArchiveCleaner);
+                for (Schedule schedule : schedules) {
+                    assertEquals(TimeUnit.SECONDS, schedule.unit());
+                    assertEquals(seconds, schedule.initial());
+                    assertEquals(seconds, schedule.delay());
+                }
+                Lsn target = log.insert(new byte[] {1}, 1);
+                schedules.get(0).task().run();
+                assertEquals(target, log.getDurableLsn());
+            } finally {
+                log.shutdown();
+            }
+        } finally {
+            recorder.shutdown();
+            owner.shutdown();
+        }
+    }
+
+    public void testDefaultBufferThreshold() {
+        checkBufferThreshold(20);
+    }
+
+    public void testBufferThresholdOnReopen() {
+        properties.setProperty("log.group.files", "3");
+        properties.setProperty("log.groups.1.path", "first");
+        properties.setProperty("log.groups.2.path", "mirror");
+        checkBufferThreshold(30);
+    }
+
+    public void testExplicitBufferThreshold() {
+        properties.setProperty("log.group.files", "3");
+        properties.setProperty("log.buffer.limit", "2");
+        checkBufferThreshold(2);
+    }
+
+    public void testZeroBufferThreshold() {
+        properties.setProperty("log.buffer.limit", "0");
+        checkBufferThreshold(0);
+    }
+
+    public void testInvalidFlushSettingsRejectedBeforeCreation() {
+        var storage = new CrashStorage(Mode.BUFFERED);
+        var factory = new LogFactoryImpl(platform, storage, properties);
+        properties.setProperty("log.flush.interval", "0");
+        assertThrows(IllegalArgumentException.class, factory::createLog);
+        properties.remove("log.flush.interval");
+        properties.setProperty("log.buffer.limit", "-1");
+        assertThrows(IllegalArgumentException.class, factory::createLog);
+        assertFalse(storage.exists("ctl.0"));
+    }
+
+    private void checkBufferThreshold(int threshold) {
+        properties.setProperty("log.file.size", "4096");
+        properties.setProperty("log.buffer.size", "64");
+        properties.setProperty("log.flush.interval", "3600");
+        CrashStorage storage = new CrashStorage(Mode.BUFFERED);
+        new LogFactoryImpl(platform, storage, properties).createLog();
+        properties.remove("log.group.files");
+        LogManager log = open(storage);
+        try {
+            // One framed record per buffer, with no file switch or periodic flush.
+            byte[] payload = new byte[36];
+            for (int i = 0; i < threshold; i++) {
+                log.insert(payload, payload.length);
+            }
+            Lsn last = log.insert(payload, payload.length);
+            assertTrue(log.getDurableLsn().isNull());
+            log.insert(payload, payload.length);
+            assertEquals(last, log.getDurableLsn());
+        } finally {
+            log.shutdown();
+        }
+    }
 
     private CrashStorage formattedLog(Mode mode) {
         properties.setProperty("log.file.size", "2048");

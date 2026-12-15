@@ -84,11 +84,13 @@ import org.simpledbm.rss.api.wal.LogManager;
  * </tr>
  * <tr>
  * <td>log.buffer.limit</td>
- * <td>Sets a limit on the maximum number of log buffers that can be allocated.</td>
+ * <td>Foreground flush threshold. Defaults to ten buffers per file in
+ * one log group. The buffer count may exceed this threshold.</td>
  * </tr>
  * <tr>
  * <td>log.flush.interval</td>
- * <td>Sets the interval (in seconds) between log flushes.</td>
+ * <td>Delay in seconds for the log writer and archive cleaner.
+ * Defaults to {@value LogManagerImpl#DEFAULT_FLUSH_INTERVAL_SECONDS} seconds.</td>
  * </tr>
  * </table>
  * 
@@ -175,8 +177,8 @@ public final class LogFactoryImpl implements LogFactory {
             archivePath = LogManagerImpl.DEFAULT_ARCHIVE_PATH;
             logBufferSize = LogManagerImpl.DEFAULT_LOG_BUFFER_SIZE;
             logFileSize = LogManagerImpl.DEFAULT_LOG_FILE_SIZE;
-            logFlushInterval = 60000;
-            maxLogBuffers = n_LogFiles * 10;
+            logFlushInterval = LogManagerImpl.DEFAULT_FLUSH_INTERVAL_SECONDS;
+            maxLogBuffers = LogManagerImpl.AUTO_BUFFER_LIMIT;
             disableExplicitFlushRequests = false;
         }
 
@@ -233,11 +235,17 @@ public final class LogFactoryImpl implements LogFactory {
             value = props.getProperty(key);
             if (value != null) {
                 maxLogBuffers = Integer.parseInt(value);
+                if (maxLogBuffers < 0) {
+                    throw new IllegalArgumentException(key + " must be non-negative");
+                }
             }
             key = "log.flush.interval";
             value = props.getProperty(key);
             if (value != null) {
                 logFlushInterval = Integer.parseInt(value);
+                if (logFlushInterval <= 0) {
+                    throw new IllegalArgumentException(key + " must be positive");
+                }
             }
             key = "log.disableFlushRequests";
             value = props.getProperty(key);

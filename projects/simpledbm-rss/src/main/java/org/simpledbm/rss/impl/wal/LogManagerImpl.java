@@ -177,6 +177,12 @@ public final class LogManagerImpl implements LogManager {
 
     static final int DEFAULT_LOG_FILES = 2;
 
+    static final int DEFAULT_FLUSH_INTERVAL_SECONDS = 6;
+
+    static final int AUTO_BUFFER_LIMIT = -1;
+
+    private static final int DEFAULT_BUFFERS_PER_FILE = 10;
+
     static final int DEFAULT_LOG_GROUPS = 1;
 
     static final int DEFAULT_CTL_FILES = 2;
@@ -485,10 +491,10 @@ public final class LogManagerImpl implements LogManager {
      */
     private final int logBufferSize;
 
-    /**
-     * Specifies the maximum number of log buffers to allocate. Thread safe.
-     */
-    private final int maxBuffers;
+    private final int configuredBufferLimit;
+
+    // Resolved from the log geometry before start publishes the open manager.
+    private int bufferFlushThreshold;
 
     /**
      * Specifies the interval between log flushes in seconds. Thread safe.
@@ -603,32 +609,9 @@ public final class LogManagerImpl implements LogManager {
         }
         int reclen = calculateLogRecordSize(length);
         bufferLock.lock();
-        /*
-         * Following code has the problem that if we run out of
-         * log buffers it will wait until the log flush kicks in.
-         * This can be a long wait depending upon how often the
-         * log writer flushes the log.
-         * An alternative is to force the log flush here.
-         */
-        /*
-        if (logBuffers.size() > anchor.maxBuffers) {
-            try {
-                buffersAvailable.await();
-            } catch (InterruptedException e) {
-                logger.error(getClass(), "insert", mcat
-                    .getMessage("EW0002"), e);
-                throw new LogException(mcat.getMessage("EW0002"), e);
-            }
-        }
-         */
-        /*
-         * FIXME Following is a temporary workaround for this issue.
-         * Problem is that this is not optimum for performance,
-         * as we don't have to wait for a full flush to complete
-         * before resuming the insert. Ideally, we want to trigger 
-         * the Log Writer here and start waiting on buffersAvailable.
-         */
-        if (logBuffers.size() > maxBuffers) {
+        // A pressure trigger, not a hard cap. Never hold the append lock
+        // while waiting for a flush or for the archiver to free a file.
+        if (logBuffers.size() > bufferFlushThreshold) {
             bufferLock.unlock();
             flush();
             bufferLock.lock();
@@ -713,6 +696,9 @@ public final class LogManagerImpl implements LogManager {
         try {
             openCtlFiles();
             pending = restoreArchiveQueue();
+            // A caller reopening an existing log need not supply log.group.files.
+            bufferFlushThreshold = configuredBufferLimit == AUTO_BUFFER_LIMIT
+                    ? DEFAULT_BUFFERS_PER_FILE * anchor.n_LogFiles : configuredBufferLimit;
             openLogFiles();
             scanToEof();
         } catch (RuntimeException e) {
@@ -1059,8 +1045,8 @@ public final class LogManagerImpl implements LogManager {
         // anchor.nextTrxId = 0;
         anchor.checkpointLsn = new Lsn();
         anchor.oldestInterestingLsn = new Lsn();
-        anchor.logFlushInterval = 6;
-        anchor.maxBuffers = 10 * anchor.n_LogFiles;
+        anchor.logFlushInterval = DEFAULT_FLUSH_INTERVAL_SECONDS;
+        anchor.maxBuffers = DEFAULT_BUFFERS_PER_FILE * anchor.n_LogFiles;
 
         return anchor;
     }
@@ -1080,7 +1066,7 @@ public final class LogManagerImpl implements LogManager {
         this.platform = po.getPlatform();
 
         this.logBufferSize = logBufferSize;
-        this.maxBuffers = maxBuffers;
+        this.configuredBufferLimit = maxBuffers;
         this.logFlushInterval = logFlushInterval;
         if (disableExplicitFlushRequests) {
             logger.warn(getClass(), "LogManagerImpl", new MessageInstance(m_WW0039).toString());

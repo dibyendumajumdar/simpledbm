@@ -91,7 +91,7 @@ implemented fixes from scenarios still to investigate.
 | WAL-006 | Fixed | [Publish only complete checkpoints](#wal-006-publish-only-complete-checkpoints). Keep the previous recovery range until the end record and all control copies have been forced. |
 | WAL-007 | Fixed | [Record framing](#recovery-at-a-file-boundary). Reject empty payloads and invalid ranges before insertion. Read existing records independently of the append buffer size. |
 | WAL-008 | Fixed | [Force the log before format writes](#wal-008-force-the-log-before-format-writes). Preserve immediate allocation error reporting for header, map and data pages. |
-| WAL-009 | Medium | `LogFactoryImpl.LogMgrParms.setDefaults` supplies 60,000 to a scheduler using seconds, while the stored anchor field is 6. The factory also computes the default buffer count before parsing the group file count. Capture scheduler arguments and pool occupancy with defaults and overrides. Decide intended defaults before changing behaviour. |
+| WAL-009 | Fixed | [Flush interval and buffer threshold](#wal-009-flush-interval-and-buffer-threshold). Restore the six-second delay and derive the threshold from the opened log. |
 | WAL-010 | Fixed | [Repeated buffer scans](#wal-010-repeated-buffer-scans). Resume at the physical cursor in each buffer's ordered map. |
 
 ## First-pass tests
@@ -203,6 +203,47 @@ can cost one WAL force per new page. A future batching scheme must
 preserve error reporting during allocation and protect the frames until
 the writes complete. The [FSM tests](fsm.md#immediate-page-formatting)
 cover ordering, failure, abort, retry and restart.
+
+## WAL-009 Flush interval and buffer threshold
+
+On `76cc8f4a` the scheduler received 60,000 seconds (16 hours and
+40 minutes). The factory also calculated the flush threshold before
+parsing the group size, so it stayed at 20 for a three-file group.
+The [original developer guide](../html/_sources/developerguide.txt)
+and [database API guide](../html/_sources/database-api.txt) specify
+six seconds and ten buffers per file in a group.
+
+Both the writer and archive cleaner now use a six-second initial delay
+and repeat delay by default. An explicit positive `log.flush.interval`
+still uses seconds. Upgrading with no override can therefore make
+eligible archives disappear sooner. The checkpoint retention rule
+is unchanged.
+
+At startup, use ten times the file count in the validated control
+file unless the caller supplied `log.buffer.limit`. Two groups of three
+files share one buffer pool with a default threshold of 30. The caller
+can omit the creation settings on reopen. The obsolete version 1
+interval and buffer count fields remain in place for compatibility.
+Neither controls runtime policy.
+
+The existing pressure check runs before insertion. With one record
+per buffer, a threshold of 20 allows 21 buffers and the next insert
+requests a flush. Zero requests a flush before every insert. The
+factory rejects negative thresholds and non-positive delays before
+creating files. A strict memory bound remains part of [R2](WAL-REQUIREMENTS.md#r2-append-and-publication).
+For a native port, resolve the policy before publishing the manager,
+keep time units explicit and release the append lock before waiting
+for a pressure flush.
+
+`TestWalCrash` records both scheduler registrations and invokes the
+writer directly. Tests cover default and overridden delays, invalid
+inputs, two-file and mirrored three-file logs, and explicit thresholds
+of zero and two. Each pressure test fits all records in one file so
+a switch cannot account for the observed force. Both default tests
+that exposed the bugs failed before the fix. All 41 crash tests passed
+20 consecutive runs with assertions and two active processors. The
+isolated JDK 25 build passed 9 common and 295 RSS tests. Windows denied
+symbolic link creation, so the storage test skipped that check internally.
 
 ## WAL-010 Repeated buffer scans
 

@@ -807,13 +807,14 @@ instance. These are specified using a Java Properties object.
 | ``log.buffer.size``               | Specifies the size of the log buffer                       |
 |                                   | in bytes. Default is 2 KB.                                 |
 +-----------------------------------+------------------------------------------------------------+
-| ``log.buffer.limit``              | Buffer count threshold for a foreground flush. The         |
-|                                   | factory default is 20, even if log.group.files changes.    |
-|                                   | The current writer can exceed this threshold.              |
+| ``log.buffer.limit``              | Foreground flush threshold. Defaults to ten buffers per    |
+|                                   | file in one log group (20 for two files). The next         |
+|                                   | insert after the count exceeds the threshold requests      |
+|                                   | a flush. Zero requests a flush before every insert.        |
 +-----------------------------------+------------------------------------------------------------+
-| ``log.flush.interval``            | Delay in seconds between background flushes. The           |
-|                                   | current factory default is 60,000 seconds. Set this        |
-|                                   | explicitly for a shorter interval.                         |
+| ``log.flush.interval``            | Positive delay in seconds for the background log writer    |
+|                                   | and archive cleaner. Both start after this delay and       |
+|                                   | repeat at the same interval. Defaults to 6 seconds.        |
 +-----------------------------------+------------------------------------------------------------+
 | ``log.disableFlushRequests``      | Deprecated. The log manager ignores this option and        |
 |                                   | warns if set to true. Explicit flush requests always       |
