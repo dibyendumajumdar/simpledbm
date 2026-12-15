@@ -2,16 +2,125 @@
 
 [RSS review plan](REVIEW-PLAN.md) | [WAL findings and design options](wal.md)
 
-Consolidated on 13 December 2026 against `de11cafb`. This is the proposed
-acceptance baseline for the Java implementation and a future native port.
-It describes what callers must be able to rely on. The current implementation
-still needs [fault tests](wal.md#risks-to-reproduce) to establish what it delivers.
+Updated 15 December 2026 against `23ea67b2` after the first ten WAL
+findings. The [remaining work](#remaining-work) is the proposed review
+order. [R1–R7](#contract) remain the acceptance baseline for the Java
+implementation and a future native port.
 
 **The essential guarantee is a recoverable prefix of complete records.**
 A transaction can append quickly and request durability through a specific
 log sequence number (LSN). A page writer can rely on the same guarantee.
 After a crash, recovery must find every acknowledged record still needed
 for restart, in order, even across a file switch.
+
+## Remaining work
+
+**Recommendation. Keep the current WAL for the next correctness pass.**
+An inserter can already assign the next logical file index and offset
+while the writer is switching physical files, provided buffer capacity
+remains. The [switch tests](wal.md#wal-001-prepare-the-successor-before-publication)
+demonstrate this at two I/O boundaries. Replacing the circular pool would
+still leave the flush, shutdown and reader contracts to resolve.
+
+### What the first pass established
+
+| Preserve | Evidence and limits |
+| --- | --- |
+| Stable LSNs, variable-length records and forward and backward recovery scans | [WAL-004 and WAL-007](wal.md#recovery-at-a-file-boundary) cover framing, sealed tails and read errors. Damage beyond the saved prefix can remain ambiguous. |
+| File preparation, publication and reuse | [WAL-001](wal.md#wal-001-prepare-the-successor-before-publication) and [WAL-002](wal.md#wal-002-resume-archiving-after-restart) cover interrupted switches and rebuilding archive work. The storage model assumes persistent file names. |
+| Forces before acknowledgement or page writes | [WAL-003](wal.md#wal-003-force-data-and-control-files), [WAL-005](wal.md#wal-005-honour-explicit-flush-requests) and [WAL-008](wal.md#wal-008-force-the-log-before-format-writes) cover local copies, eviction, cleaning and immediate FSM format writes. Keep allocation errors visible to the caller. |
+| Checkpoint publication and the recovery retention limit | [WAL-006](wal.md#wal-006-publish-only-complete-checkpoints) protects the previous checkpoint until publication succeeds. Independent readers still need protection. |
+| Background progress and efficient targeted flushes | [WAL-009](wal.md#wal-009-flush-interval-and-buffer-threshold) and [WAL-010](wal.md#wal-010-repeated-buffer-scans) restore the defaults and avoid rescanning forced records. The threshold can be exceeded. |
+
+### Next correctness pass
+
+An [isolated probe](wal.md#follow-up-probes) reproduced the first case
+in each of the first three areas. Start by turning those observations
+into permanent tests. The additional cases below are proposed checks.
+Keep public signatures and version 1 files compatible.
+
+1. **WAL-011 · Flush completion and progress (R2–R3).** Start with a future LSN.
+   `handleFlushRequest_` uses the target as an upper bound on writes
+   and returns without verifying that the target was reached. With only
+   A appended, request the next record's LSN. Require an error, then
+   append B and verify normal flush and restart. Also test an offset
+   inside a record, a marker, an older valid target and an empty log.
+   Define validation for expired targets without requiring an archive
+   read on every satisfied flush. Pause a force, queue overlapping
+   requests and append beyond the batch. Each success must survive
+   restart. Fail the force and verify retry or explicit failure for
+   every waiter. A full flush needs a finite target under continuous
+   appends. Preserve pending checkpoint publication when E is already
+   durable.
+2. **WAL-012 · Shutdown and failure reporting (R7).** `shutdown()` sets `stopped`
+   before its final flush, but `assertIsOpen()` checks `started` and
+   `errored`. The final flush exception is logged and the result of
+   waiting for archive termination is ignored. Pause a writer during
+   shutdown, race an insert and a queued flush, and inject a final
+   force failure. Verify an admission cutoff, observable failure,
+   completed or failed waiters and no I/O after close. Repeat with
+   a running cleaner and an interrupted archive wait. Check propagation
+   through server shutdown and define whether a stopped instance can
+   be started again.
+3. **WAL-013 · Reader lifetime and cleanup (R5–R6).** Both scan implementations
+   have empty `close()` methods. The cleaner uses the checkpoint limit
+   alone. Hold a scan across slot reuse, a checkpoint and cleanup.
+   Check both directions, individual reads racing deletion and release
+   on close or failure. A backward reader can still need earlier files.
+   Decide the promised range, live versus snapshot behaviour, the
+   result of starting at expired history and what happens when a
+   long-running reader exhausts the retention budget.
+4. **Bounded append memory (R1–R3).** Measure peak occupied buffers
+   with a stalled writer and several producers. Include a record that
+   needs an end marker and a new buffer, an exact fit and an oversized
+   record. Define a byte or buffer budget including in-flight writes.
+   Prove progress with capacity available and bounded waiting or an
+   error at exhaustion. No producer may hold the append lock while
+   waiting. Wake blocked producers on failure and shutdown.
+5. **Transaction recovery (R4–R6).** With the transaction manager,
+   crash after durable prepare and before end. Define the outcome of
+   that local transaction and its pending actions. Keep both forces
+   until this is settled. Any relaxed commit mode needs a separate
+   policy and recovery tests. Interleave a long transaction and a dirty
+   page across a checkpoint and cleanup. Restart again during undo
+   after a compensation record is forced. Verify page contents,
+   predecessor links and exactly-once effects of deferred actions.
+   Reuse the [transaction cases](tx.md#follow-ups-and-portability) and
+   the [integration matrix](#acceptance-tests) below.
+
+### Recovery limits and storage decisions
+
+These questions affect what durability can be promised even if the
+current switch algorithm is retained. Investigate them alongside the
+correctness pass before selecting a new layout.
+
+| Boundary | Evidence needed and decision |
+| --- | --- |
+| Reused tail (WAL-004) | Compare a shorter reused file with damage to the logical index of an acknowledged record beyond the saved cursor. Version 1 can present the same evidence for both. Specify when startup must stop and whether additional durable metadata is necessary. |
+| Control copies and mirrored groups | Restart uses the first control copy and reads data from group zero. Tear a control write, lose the first copy and diverge two otherwise valid copies. A checksum alone cannot prove freshness. Define required copies, failure policy and evidence needed for safe selection or repair. |
+| Archive and file-name persistence | Model loss of a newly created archive name after file force and before or after slot release. Test short writes, disk exhaustion and interruption during reuse. Specify what each supported storage backend guarantees before releasing the only remaining source. Include actual process interruption tests and state which power-loss cases remain unverified. |
+| Limits and compatibility | Exercise index and offset exhaustion before publication. Preserve fixtures for existing partially filled logs, one-slot logs, archived records and repeated restart. Any new on-disk evidence or record fragmentation needs a separate compatibility and migration decision. |
+
+### When to reconsider the design
+
+First measure concurrent commit latency and physical forces with the
+current transaction barriers. Evaluate group commit independently of
+file layout. A read cache needs evidence of repeated reads after buffer
+reuse. Compare the circular pool with [prepared stable segments](wal.md#candidate-design)
+only under the same durability policy, including stalled archiving,
+reserve exhaustion and the [measurements below](#benchmark-criteria).
+Consider a layout change if the recovery guarantees require new metadata
+or the existing pool fails agreed latency, throughput or space goals.
+No numerical goals have been agreed yet.
+
+Measure checkpoint, tuple and structural record sizes and unused file
+tails before lifting size limits. Supporting a record across memory
+buffers can preserve disk framing. Crossing files requires rules for
+fragment checksums, reverse traversal, partial tails and retention.
+Keep long-term export, backup replay and replication outside the local durability contract.
+Define separate backup horizons, replica lag and acknowledgement
+semantics if those features are requested. The current archive may
+hold the only copy of required history after slot reuse. Removing that copy requires another local retention scheme.
 
 ## Scope and compatibility
 
@@ -208,8 +317,10 @@ The existing [WAL tests](wal.md#first-pass-tests) check logical behaviour.
 The restart suites discard the cache after making the WAL durable.
 Neither proves the physical ordering of writes and forces.
 
-Start with a controllable [storage](st.md) implementation that distinguishes
-written bytes from forced bytes and records operation order per file.
+Extend [CrashStorage](../../projects/simpledbm-rss/src/test/java/org/simpledbm/rss/impl/wal/CrashStorage.java),
+which distinguishes written bytes from forced bytes and records
+operation order per file. Its current model assumes atomic individual
+writes and immediately persistent file names.
 Model synchronous writes separately. Stop at named boundaries, discard
 volatile state **without calling clean shutdown**, reopen on the durable
 image, and repeat recovery. Compare against an independent list of
@@ -230,16 +341,7 @@ provides the required guarantees.
 | Switch and corruption, R5–R7 | Interrupt each header, control copy and archive transition. Restart with no free slot. Stall a reader across cleanup. Inject short reads, stale checksums, missing files and failure in one group. No silent truncation or reuse of required history. | WAL-001, WAL-002, WAL-004 |
 | Lifecycle, R2–R7 | Stop with queued flushes, blocked appenders and outstanding I/O. Verify a clean reopen or explicit failure, no stranded callers and no access after close. | `TestServer`, [buffer shutdown](bm.md), WAL-009 |
 
-## Decisions before implementation
-
-| Question | Recommended starting point | Evidence or decision needed |
-| --- | --- | --- |
-| How should files switch? | Compare the current circular pool with [stable logical files and background preparation](wal.md#candidate-design). | Measure switch latency, reserve exhaustion and disk use. Define how partially used legacy logs reopen before any layout change. |
-| Must one record span files? | Allow a single logical record to cross memory buffers first. Preserve the current disk framing initially. | Measure checkpoint, tuple and structural record sizes and wasted tails. Disk spanning needs a compatible format, fragment checksums, reverse traversal, retention and partial-tail recovery. |
-| Which copies are required? | Preserve configured local copies and fail a durability request if a required copy fails. | Specify degraded operation, control-copy selection, repair, supported storage modes and behaviour on disk exhaustion. |
-| Is relaxed commit needed? | Keep page and checkpoint barriers mandatory. Keep both transaction barriers until the prepare-only case is resolved. | Any future relaxed commit policy needs its own explicit setting and recovery tests. |
-| Is historical export or replication needed? | Defer both. Keep required local history independent of optional consumers. | Specify backup horizon, lag budget, resynchronisation and whether a remote acknowledgement means receipt, force or apply. |
-| How long can readers retain files? | Protect active reads and recovery. | Define snapshot versus live scan behaviour, expired starts, abandoned readers, disk budgets and cancellation. |
+## Benchmark criteria
 
 Before replacement, benchmark equivalent durability settings on the same
 storage. Measure append throughput and latency, commit latency including

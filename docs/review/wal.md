@@ -1,6 +1,6 @@
 # Write-ahead log review
 
-[Review plan](REVIEW-PLAN.md) | [Consolidated requirements](WAL-REQUIREMENTS.md) | 14 December 2026
+[Review plan](REVIEW-PLAN.md) | [Remaining work](WAL-REQUIREMENTS.md#remaining-work) | 15 December 2026
 
 ## Boundary
 
@@ -40,11 +40,11 @@ retained both barriers pending a restart test between prepare and end.
 Commit holds the transaction manager latch in shared mode, so the writer
 must be able to finish without taking that latch exclusively.
 
-## Requirements for the replacement
+## Requirements and next steps
 
 [WAL-REQUIREMENTS.md](WAL-REQUIREMENTS.md) consolidates the contract,
 [acceptance tests](WAL-REQUIREMENTS.md#acceptance-tests) and
-[open decisions](WAL-REQUIREMENTS.md#decisions-before-implementation).
+[storage decisions](WAL-REQUIREMENTS.md#recovery-limits-and-storage-decisions).
 This review retains the current implementation findings and design options.
 
 Two assumptions from the first review changed during the transaction pass.
@@ -93,6 +93,23 @@ implemented fixes from scenarios still to investigate.
 | WAL-008 | Fixed | [Force the log before format writes](#wal-008-force-the-log-before-format-writes). Preserve immediate allocation error reporting for header, map and data pages. |
 | WAL-009 | Fixed | [Flush interval and buffer threshold](#wal-009-flush-interval-and-buffer-threshold). Restore the six-second delay and derive the threshold from the opened log. |
 | WAL-010 | Fixed | [Repeated buffer scans](#wal-010-repeated-buffer-scans). Resume at the physical cursor in each buffer's ordered map. |
+| WAL-011 | Open | [Flush returned below a future target](#follow-up-probes). |
+| WAL-012 | Open | [Shutdown returned normally after a failed final force](#follow-up-probes). |
+| WAL-013 | Open | [Cleanup deleted an active scan's next record](#follow-up-probes). |
+
+## Follow-up probes
+
+An isolated JDK 25 probe against `23ea67b2` used the real WAL with
+[CrashStorage](#storage-fault-tests) in buffered mode, default two-file
+groups and a 3,600-second background delay. These observations still
+need permanent regression tests. See the [next correctness pass](WAL-REQUIREMENTS.md#next-correctness-pass)
+for expected outcomes and related cases.
+
+| ID | Reproduction | Observed result |
+| --- | --- | --- |
+| WAL-011 | Insert one payload byte at (1,17). Request a flush through (1,46) before appending the next record. | The call returned normally with durable LSN (1,17). The next insert then received (1,46). No already acknowledged record was lost in this probe. |
+| WAL-012 | After WAL-011, leave the second record buffered. Fail the force of `./a.0` during shutdown. Reopen the durable image. | Shutdown logged the exception and returned normally. Restart ended at (1,17). The second insert had no successful flush after it was appended. The failure is the silent drain failure at the API boundary. |
+| WAL-013 | On a fresh log, append 1,300 bytes and one byte, then flush both. Read the first record of a forward scan. Append two 1,300-byte checkpoint records, register the begin as the retention limit, force the end and run the cleaner. | Archive `./1.log` existed before cleanup. The next scan step needed (1,1345) and failed opening the deleted archive. Checkpoint recovery itself did not need file 1. |
 
 ## First-pass tests
 
