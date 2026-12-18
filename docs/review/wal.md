@@ -765,6 +765,9 @@ symbolic link creation, so the storage test skipped that check internally.
 
 ## Candidate design
 
+See [WAL-DESIGN.md](WAL-DESIGN.md) for the proposed native implementation,
+open durability decisions, milestones and effort estimate.
+
 **Recommendation for the eventual rewrite.** Allocate a fresh file for
 each successive logical file index in each group. Keep the existing
 file-index and offset LSN. Assign LSNs in memory and allocate space on
@@ -794,9 +797,11 @@ required archive copy is safe. Specify the disk budget, space exhaustion,
 allocation failure and shutdown behaviour. A slow archive can still exert
 backpressure when retention or capacity requires it.
 
-Preserve existing storage groups. Decide how old control files and partially
-filled circular logs are opened before changing the layout. A stable LSN
-encoding alone does not make the two layouts interchangeable.
+Keep existing storage groups in the Java reference. Start the native
+prototype with one local copy. Decide how to support mirrored groups and
+migrate old control files and partially filled circular logs before replacing
+an existing deployment. A stable LSN encoding alone does not make the two
+layouts interchangeable.
 
 ## Evaluation and portability
 

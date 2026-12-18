@@ -1,5 +1,7 @@
 # WAL interface for the replacement design
 
+[Proposed implementation, milestones and effort estimate](WAL-DESIGN.md)
+
 The WAL provides an ordered sequence of opaque records. A successful
 flush guarantees a recoverable prefix of complete records. The transaction
 manager interprets the payloads and decides which transactions to redo or
