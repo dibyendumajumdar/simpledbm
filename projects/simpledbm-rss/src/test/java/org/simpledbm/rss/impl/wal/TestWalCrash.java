@@ -208,6 +208,167 @@ public class TestWalCrash extends BaseTestCase {
         recovered.close();
     }
 
+    public void testFutureTargetCannotAcknowledgeNextInsert() {
+        CrashStorage storage = formattedLog(Mode.BUFFERED);
+        LogManager log = open(storage);
+        Lsn first;
+        Lsn next = new Lsn(1, 46);
+        CrashStorage image;
+        try {
+            log.flush();
+            log.flush(new Lsn());
+            assertTrue(log.getDurableLsn().isNull());
+            first = log.insert(new byte[] {1}, 1);
+            assertThrows(LogException.class, () -> log.flush(next));
+            assertEquals(next, log.insert(new byte[] {2}, 1));
+            log.flush(next);
+            log.flush(first);
+            assertEquals(next, log.getDurableLsn());
+            image = storage.crashImage(Mode.BUFFERED);
+        } finally {
+            log.shutdown();
+        }
+        LogManager recovered = open(image);
+        try {
+            recovered.flush(first);
+            assertEquals(next, recovered.getDurableLsn());
+            assertArrayEquals(new byte[] {1}, recovered.read(first).getData());
+            assertArrayEquals(new byte[] {2}, recovered.read(next).getData());
+        } finally {
+            recovered.shutdown();
+        }
+    }
+
+    public void testRejectNonRecordTargets() {
+        LogManager log = open(formattedLog(Mode.BUFFERED));
+        try {
+            assertThrows(LogException.class, () -> log.flush(new Lsn(1, 17)));
+            Lsn first = append(log, 1);
+            append(log, 2);
+            assertThrows(LogException.class, () -> log.flush(new Lsn(1, 18)));
+            // The outgoing file ends with a marker after the 1328-byte record.
+            assertThrows(LogException.class, () -> log.flush(new Lsn(1, 1345)));
+            assertThrows(LogException.class, () -> log.flush(new Lsn(1, 0)));
+            log.flush(first);
+            assertEquals(first, log.getDurableLsn());
+        } finally {
+            log.shutdown();
+        }
+    }
+
+    public void testFullFlushDoesNotChaseNewBuffers() {
+        CrashStorage storage = formattedLog(Mode.BUFFERED);
+        properties.setProperty("log.buffer.size", "64");
+        LogManager log = open(storage);
+        try {
+            byte[] data = new byte[36];
+            log.insert(data, data.length);
+            Lsn target = log.insert(data, data.length);
+            storage.before = event -> {
+                if (event.operation() == Operation.FORCE) {
+                    storage.before = ignored -> {};
+                    log.insert(data, data.length);
+                }
+            };
+            log.flush();
+            assertTrue(log.getMaxLsn().compareTo(target) > 0);
+            assertEquals(target, log.getDurableLsn());
+        } finally {
+            log.shutdown();
+        }
+    }
+
+    public void testOverlappingFlushes() throws Exception {
+        checkOverlappingFlushes(false);
+    }
+
+    public void testWaitingFlushRetriesFailedForce() throws Exception {
+        checkOverlappingFlushes(true);
+    }
+
+    private void checkOverlappingFlushes(boolean failFirst) throws Exception {
+        CrashStorage storage = formattedLog(Mode.BUFFERED);
+        LogManager log = open(storage);
+        var forcing = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var waiting = new CountDownLatch(1);
+        var failure = new IllegalStateException("First force failed");
+        var cuts = new ArrayList<CrashStorage>();
+        try (var workers = Executors.newFixedThreadPool(2)) {
+            Lsn first = log.insert(new byte[] {1}, 1);
+            Lsn second = log.insert(new byte[] {2}, 1);
+            storage.before = event -> {
+                if (event.operation() == Operation.FORCE) {
+                    cuts.add(storage.crashImage(Mode.BUFFERED));
+                    if (cuts.size() == 1) {
+                        forcing.countDown();
+                        awaitRelease(release);
+                        if (failFirst) {
+                            throw failure;
+                        }
+                    }
+                }
+            };
+            var writer = workers.submit(() -> log.flush(first));
+            try {
+                assertTrue(forcing.await(10, TimeUnit.SECONDS));
+                var waiter = workers.submit(() -> {
+                    waiting.countDown();
+                    log.flush(second);
+                });
+                assertTrue(waiting.await(10, TimeUnit.SECONDS));
+                log.insert(new byte[] {3}, 1);
+                assertTrue(log.getDurableLsn().isNull());
+                release.countDown();
+                if (failFirst) {
+                    assertSame(failure, assertThrows(ExecutionException.class,
+                            () -> writer.get(10, TimeUnit.SECONDS)).getCause());
+                } else {
+                    writer.get(10, TimeUnit.SECONDS);
+                }
+                waiter.get(10, TimeUnit.SECONDS);
+            } finally {
+                release.countDown();
+            }
+            assertEquals(second, log.getDurableLsn());
+            assertEquals(2, cuts.size());
+            // Immediately before the second force, only a successful first
+            // force can have left a recoverable record.
+            LogManager before = open(cuts.get(1));
+            try {
+                assertEquals(failFirst ? new Lsn() : first, before.getMaxLsn());
+            } finally {
+                before.shutdown();
+            }
+            LogManager after = open(storage.crashImage(Mode.BUFFERED));
+            try {
+                assertEquals(second, after.getMaxLsn());
+                assertArrayEquals(new byte[] {1}, after.read(first).getData());
+                assertArrayEquals(new byte[] {2}, after.read(second).getData());
+            } finally {
+                after.shutdown();
+            }
+        } finally {
+            storage.before = ignored -> {};
+            log.shutdown();
+        }
+    }
+
+    public void testAlreadyDurableTargetPublishesCheckpoint() {
+        CrashStorage storage = formattedLog(Mode.BUFFERED);
+        LogManager log = open(storage);
+        try {
+            Lsn begin = log.insert(new byte[] {1}, 1);
+            Lsn end = log.insert(new byte[] {2}, 1);
+            log.flush(end);
+            log.setCheckpointLsn(begin, begin);
+            log.flush(end);
+            checkCheckpoint(storage.crashImage(Mode.BUFFERED), begin, end, begin);
+        } finally {
+            log.shutdown();
+        }
+    }
+
     public void testAcknowledgedRecordSurvivesCrash() {
         checkAcknowledgedRecord(Mode.SYNCHRONOUS);
         checkAcknowledgedRecord(Mode.BUFFERED);

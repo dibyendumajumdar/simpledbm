@@ -142,24 +142,22 @@ public interface LogManager {
     LogRecord read(Lsn lsn);
 
     /**
-     * Forces all the Log Records to disk upto the specified Lsn. Will block the
-     * caller until the flush is completed. Note that depending upon the
-     * implementation, flushing the Log may or may not impact other operations
-     * such as inserting new records, and reading log records.
-     * 
-     * @param upto Lsn of the Log Record
+     * Blocks until the durable prefix covers the supplied record. Pass an
+     * LSN returned by this log. Future targets and invalid buffered record
+     * addresses are rejected. Once a buffer has been retired, coverage does
+     * not imply that the record boundary can be verified or read back.
+     *
+     * @param upto record LSN, the zero LSN for an empty prefix, or null
+     *             for the same behaviour as {@link #flush()}
      * @throws LogException On error
      */
     void flush(Lsn upto);
 
     /**
-     * Forces all Log Records to disk. Will block the caller until the flush is
-     * completed. Note that depending upon the implementation, flushing the Log
-     * may or may not impact other operations such as inserting new records, and
-     * reading log records. Note that after a complete flush, the methods
-     * {@link #getMaxLsn()} and {@link #getDurableLsn()} will return the same
-     * Lsn.
-     * 
+     * Blocks until all records published at entry are durable. Concurrent
+     * inserts may advance {@link #getMaxLsn()} beyond {@link #getDurableLsn()}
+     * while this call is in progress.
+     *
      * @throws LogException On error
      */
     void flush();

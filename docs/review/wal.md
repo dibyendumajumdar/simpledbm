@@ -93,7 +93,7 @@ implemented fixes from scenarios still to investigate.
 | WAL-008 | Fixed | [Force the log before format writes](#wal-008-force-the-log-before-format-writes). Preserve immediate allocation error reporting for header, map and data pages. |
 | WAL-009 | Fixed | [Flush interval and buffer threshold](#wal-009-flush-interval-and-buffer-threshold). Restore the six-second delay and derive the threshold from the opened log. |
 | WAL-010 | Fixed | [Repeated buffer scans](#wal-010-repeated-buffer-scans). Resume at the physical cursor in each buffer's ordered map. |
-| WAL-011 | Open | [Flush returned below a future target](#follow-up-probes). |
+| WAL-011 | Fixed | [Flush completion](#wal-011-flush-completion). Bound the batch at entry and verify durable coverage. |
 | WAL-012 | Open | [Shutdown returned normally after a failed final force](#follow-up-probes). |
 | WAL-013 | Open | [Cleanup deleted an active scan's next record](#follow-up-probes). |
 
@@ -101,7 +101,7 @@ implemented fixes from scenarios still to investigate.
 
 An isolated JDK 25 probe against `23ea67b2` used the real WAL with
 [CrashStorage](#storage-fault-tests) in buffered mode, default two-file
-groups and a 3,600-second background delay. These observations still
+groups and a 3,600-second background delay. WAL-012 and WAL-013 still
 need permanent regression tests. See the [next correctness pass](WAL-REQUIREMENTS.md#next-correctness-pass)
 for expected outcomes and related cases.
 
@@ -110,6 +110,32 @@ for expected outcomes and related cases.
 | WAL-011 | Insert one payload byte at (1,17). Request a flush through (1,46) before appending the next record. | The call returned normally with durable LSN (1,17). The next insert then received (1,46). No already acknowledged record was lost in this probe. |
 | WAL-012 | After WAL-011, leave the second record buffered. Fail the force of `./a.0` during shutdown. Reopen the durable image. | Shutdown logged the exception and returned normally. Restart ended at (1,17). The second insert had no successful flush after it was appended. The failure is the silent drain failure at the API boundary. |
 | WAL-013 | On a fresh log, append 1,300 bytes and one byte, then flush both. Read the first record of a forward scan. Append two 1,300-byte checkpoint records, register the begin as the retention limit, force the end and run the cleaner. | Archive `./1.log` existed before cleanup. The next scan step needed (1,1345) and failed opening the deleted archive. Checkpoint recovery itself did not need file 1. |
+
+## WAL-011 Flush completion
+
+The [original probe](#follow-up-probes) exposed a missing completion
+check. The writer treated the target only as a stopping point. A full
+flush could also keep following new buffers while producers appended.
+
+Each request now takes a snapshot of the published tail before waiting
+for the writer. A full flush uses that finite target. A future target
+fails immediately. The zero LSN represents the empty prefix. The writer
+checks durable coverage before publishing any eligible checkpoint, even
+when the requested records were already durable.
+
+The tail and the durable LSN are known record positions. For other
+targets, reject impossible file positions and use the ordered buffer
+indexes under the buffer lock to reject markers and interior offsets.
+Once a buffer retires, only durable coverage can be established cheaply.
+Callers must supply a genuine LSN. No archive read or permanent record
+index is needed. In a native port, copy the published LSN atomically
+and keep references to index entries within the buffer lock.
+
+Six TestWalCrash cases cover the probe and retry after restart, invalid
+addresses, an append during a multi-buffer flush, overlapping requests
+with successful and failed forces, and publication of a checkpoint whose
+end was already durable. The overlap tests inspect the durable image
+before the second force and after it returns.
 
 ## First-pass tests
 

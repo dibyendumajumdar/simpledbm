@@ -905,6 +905,15 @@ When new log records are created, initially they are stored in the
 Log Buffers. The log records are flushed to disk either upon request
 or by the background thread that periodically flushes the Log.
 Clients can request a blocking flush through a specified LSN.
+Use an LSN returned by the log. A future LSN raises ``LogException``.
+The writer checks record boundaries while the buffer is indexed. For
+older records a successful flush guarantees durable coverage even if
+the corresponding archive has since been deleted.
+
+``flush()`` and ``flush(null)`` cover all records published at entry.
+Concurrent inserts can advance the log beyond that point. The zero
+LSN requests an empty prefix.
+
 The writer flushes each configured log group before reporting the
 corresponding records as durable.
 It also flushes each control file whenever it updates that copy.

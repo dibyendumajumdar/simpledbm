@@ -2,8 +2,7 @@
 
 [RSS review plan](REVIEW-PLAN.md) | [WAL findings and design options](wal.md)
 
-Updated 15 December 2026 against `23ea67b2` after the first ten WAL
-findings. The [remaining work](#remaining-work) is the proposed review
+Updated 18 December 2026 after WAL-011. The [remaining work](#remaining-work) is the proposed review
 order. [R1–R7](#contract) remain the acceptance baseline for the Java
 implementation and a future native port.
 
@@ -20,7 +19,7 @@ An inserter can already assign the next logical file index and offset
 while the writer is switching physical files, provided buffer capacity
 remains. The [switch tests](wal.md#wal-001-prepare-the-successor-before-publication)
 demonstrate this at two I/O boundaries. Replacing the circular pool would
-still leave the flush, shutdown and reader contracts to resolve.
+still leave the shutdown and reader contracts to resolve.
 
 ### What the first pass established
 
@@ -34,25 +33,11 @@ still leave the flush, shutdown and reader contracts to resolve.
 
 ### Next correctness pass
 
-An [isolated probe](wal.md#follow-up-probes) reproduced the first case
-in each of the first three areas. Start by turning those observations
-into permanent tests. The additional cases below are proposed checks.
-Keep public signatures and version 1 files compatible.
+[WAL-011](wal.md#wal-011-flush-completion) now covers flush completion
+and progress. Turn the remaining [probes](wal.md#follow-up-probes) into
+permanent tests. Keep public signatures and version 1 files compatible.
 
-1. **WAL-011 · Flush completion and progress (R2–R3).** Start with a future LSN.
-   `handleFlushRequest_` uses the target as an upper bound on writes
-   and returns without verifying that the target was reached. With only
-   A appended, request the next record's LSN. Require an error, then
-   append B and verify normal flush and restart. Also test an offset
-   inside a record, a marker, an older valid target and an empty log.
-   Define validation for expired targets without requiring an archive
-   read on every satisfied flush. Pause a force, queue overlapping
-   requests and append beyond the batch. Each success must survive
-   restart. Fail the force and verify retry or explicit failure for
-   every waiter. A full flush needs a finite target under continuous
-   appends. Preserve pending checkpoint publication when E is already
-   durable.
-2. **WAL-012 · Shutdown and failure reporting (R7).** `shutdown()` sets `stopped`
+1. **WAL-012 · Shutdown and failure reporting (R7).** `shutdown()` sets `stopped`
    before its final flush, but `assertIsOpen()` checks `started` and
    `errored`. The final flush exception is logged and the result of
    waiting for archive termination is ignored. Pause a writer during
@@ -62,7 +47,7 @@ Keep public signatures and version 1 files compatible.
    a running cleaner and an interrupted archive wait. Check propagation
    through server shutdown and define whether a stopped instance can
    be started again.
-3. **WAL-013 · Reader lifetime and cleanup (R5–R6).** Both scan implementations
+2. **WAL-013 · Reader lifetime and cleanup (R5–R6).** Both scan implementations
    have empty `close()` methods. The cleaner uses the checkpoint limit
    alone. Hold a scan across slot reuse, a checkpoint and cleanup.
    Check both directions, individual reads racing deletion and release
@@ -70,14 +55,14 @@ Keep public signatures and version 1 files compatible.
    Decide the promised range, live versus snapshot behaviour, the
    result of starting at expired history and what happens when a
    long-running reader exhausts the retention budget.
-4. **Bounded append memory (R1–R3).** Measure peak occupied buffers
+3. **Bounded append memory (R1–R3).** Measure peak occupied buffers
    with a stalled writer and several producers. Include a record that
    needs an end marker and a new buffer, an exact fit and an oversized
    record. Define a byte or buffer budget including in-flight writes.
    Prove progress with capacity available and bounded waiting or an
    error at exhaustion. No producer may hold the append lock while
    waiting. Wake blocked producers on failure and shutdown.
-5. **Transaction recovery (R4–R6).** With the transaction manager,
+4. **Transaction recovery (R4–R6).** With the transaction manager,
    crash after durable prepare and before end. Define the outcome of
    that local transaction and its pending actions. Keep both forces
    until this is settled. Any relaxed commit mode needs a separate
@@ -197,7 +182,10 @@ end markers must stay out of the logical stream.
   preceding record are durable. An already satisfied target succeeds
   without regressing the durable position. `flush()` covers at least
   the published prefix at invocation. In a quiescent log the two getters
-  then agree. A future or invalid target must never receive false success.
+  then agree. Reject future targets, impossible file
+  positions and invalid record boundaries in indexed buffers. For older
+  history, callers must supply an issued LSN. Success guarantees prefix
+  coverage even if the archive has expired.
 - Allow a finite batch to satisfy multiple callers. For example, if A
   and B are in the batch and C arrives during its force, wake waiters
   for A and B on success. C waits until its own bytes are covered.
@@ -333,7 +321,7 @@ provides the required guarantees.
 | Test family | Required observation | Coverage to reuse or extend |
 | --- | --- | --- |
 | Framing and reads, R1–R2 | Mutate input after return. Check empty log, invalid ranges, exact fit, one byte over, marker in a separate buffer, reopen with smaller buffers, and both scan directions across several switches. | `TestWalContract`, `TestLsn`, `TestLogManager`, WAL-007 |
-| Concurrent force, R2–R3 | Pause before force, append another batch, fill the pool and fail or complete I/O. Only satisfied waiters succeed. Reopen after each successful barrier. | WAL-003, WAL-009 |
+| Concurrent force, R2–R3 | Pause before force, append another batch, fill the pool and fail or complete I/O. Only satisfied waiters succeed. Reopen after each successful barrier. | WAL-003, WAL-009, WAL-011 |
 | Page ordering, R3–R4 | Stall or fail a force before eviction, cleaning and direct formatting. Test allocation errors and restart with a missing extent. No dependent page can reach durable storage first, including with explicit flush suppression configured. | [BM-001](bm.md), [PM](pm.md), [FSM](fsm.md), WAL-005, WAL-008 |
 | Transaction history, R4–R5 | Interleave transactions, rollback before force, switch between prepare and end, and restart during undo. Verify predecessor chains and deferred actions. Resolve prepare-only outcome in the transaction review. | [TX-002 and TX-003](tx.md), [container drop and ID reuse](fsm.md#container-recovery) |
 | Checkpoint, R5–R6 | Keep a long transaction and an older dirty page. Switch between B and E. Run cleanup before and after publication, including E already forced. Test pinned clean and dirty pages and redo with no dirty pages. | [BM-004 and BM-007](bm.md), [TX-001](tx.md), WAL-006 |

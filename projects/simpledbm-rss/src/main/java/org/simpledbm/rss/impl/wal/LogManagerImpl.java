@@ -592,6 +592,10 @@ public final class LogManagerImpl implements LogManager {
             "A log record must contain a nonempty prefix of the supplied data");
     static Message m_WW0039 = new Message('R', 'W', MessageType.WARN, 39,
             "Ignoring log.disableFlushRequests=true because page writes require a durable log");
+    static Message m_EW0040 = new Message('R', 'W', MessageType.ERROR, 40,
+            "Invalid log flush target {0}");
+    static Message m_EW0041 = new Message('R', 'W', MessageType.ERROR, 41,
+            "Log flush stopped at {0} before reaching {1}");
 
     /* (non-Javadoc)
      * @see org.simpledbm.rss.api.wal.LogManager#insert(byte[], int)
@@ -649,8 +653,42 @@ public final class LogManagerImpl implements LogManager {
      */
     public final void flush(Lsn upto) {
         assertIsOpen();
-        // Page writes depend on this barrier even between checkpoints.
+        // Snapshot the published tail before waiting for any other flush.
+        Lsn tail = anchor.maxLsn;
+        if (upto == null) {
+            upto = tail;
+        } else if (!upto.isNull() && !upto.equals(tail)
+                && (upto.compareTo(tail) > 0 || !isFlushTarget(upto))) {
+            throw new LogException(new MessageInstance(m_EW0040, upto));
+        }
         handleFlushRequest(new FlushRequest(upto));
+    }
+
+    private boolean isFlushTarget(Lsn target) {
+        if (target.getIndex() < 1 || target.getOffset() < FIRST_LSN.getOffset()
+                || target.getOffset() >= getEofPos() - LOGREC_HEADER_SIZE) {
+            return false;
+        }
+        if (target.equals(anchor.durableLsn)) {
+            return true;
+        }
+        bufferLock.lock();
+        try {
+            // Buffers are ordered and cover a contiguous suffix. Check exact
+            // record boundaries wherever the in-memory index still exists.
+            for (var it = logBuffers.descendingIterator(); it.hasNext();) {
+                LogBuffer buf = it.next();
+                if (!buf.records.isEmpty() && target.compareTo(buf.records.firstKey()) >= 0) {
+                    LogRecordBuffer record = buf.find(target);
+                    return record != null && record.getDataLength() != 0;
+                }
+            }
+            // Older history may already have been discarded. A barrier only
+            // guarantees coverage there, without opening an archive.
+            return target.compareTo(anchor.durableLsn) <= 0;
+        } finally {
+            bufferLock.unlock();
+        }
     }
 
     /* (non-Javadoc)
@@ -1644,8 +1682,7 @@ public final class LogManagerImpl implements LogManager {
                     // prefix, including any end marker. Include an exact match.
                     for (LogRecordBuffer rec : buf.records.tailMap(
                             anchor.durableCurrentLsn, true).values()) {
-                        if (req.upto != null
-                                && rec.getLsn().compareTo(req.upto) > 0) {
+                        if (rec.getLsn().compareTo(req.upto) > 0) {
                             // System.err.println("BREAKING FLUSH AS REACHED TARGET LSN=" + req.upto);
                             // we haven't finished with the buffer yet!!
                             flushedAllRecs = false;
@@ -1702,6 +1739,9 @@ public final class LogManagerImpl implements LogManager {
             iorequests.clear();
         }
 
+        if (anchor.durableLsn.compareTo(req.upto) < 0) {
+            throw new LogException(new MessageInstance(m_EW0041, anchor.durableLsn, req.upto));
+        }
         if (pendingCheckpoint != null) {
             publishCheckpoint();
         }
