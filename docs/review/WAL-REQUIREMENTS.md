@@ -56,12 +56,18 @@ correctness pass before selecting a new layout.
 
 | Boundary | Evidence needed and decision |
 | --- | --- |
-| Reused tail (WAL-004) | Compare a shorter reused file with damage to the logical index of an acknowledged record beyond the saved cursor. Version 1 can present the same evidence for both. Specify when startup must stop and whether additional durable metadata is necessary. |
+| Reused tail (WAL-004) | [Paired images](wal.md#wal-004-reused-slot-recovery) prove that a shorter log and a damaged acknowledged record can have identical durable bytes. Reject invalid first-record candidates. Reliable detection later requires independent durable evidence of the required prefix. Evaluate publication cost and control-copy safety together. |
 | Control copies and mirrored groups | Restart uses the first control copy and reads data from group zero. Tear a control write, lose the first copy and diverge two otherwise valid copies. A checksum alone cannot prove freshness. Define required copies, failure policy and evidence needed for safe selection or repair. |
 | Archive and file-name persistence | Model loss of a newly created archive name after file force and before or after slot release. Test short writes, disk exhaustion and interruption during reuse. Specify what each supported storage backend guarantees before releasing the only remaining source. Include actual process interruption tests and state which power-loss cases remain unverified. |
 | Limits and compatibility | Exercise index and offset exhaustion before publication. Preserve fixtures for existing partially filled logs, one-slot logs, archived records and repeated restart. Any new on-disk evidence or record fragmentation needs a separate compatibility and migration decision. |
 
 ### When to reconsider the design
+
+For the eventual rewrite, [prefer fresh, monotonically numbered files](wal.md#candidate-design)
+with zero-filled unwritten regions and a small reserve prepared in the
+background. This eliminates the stale payload ambiguity demonstrated by
+WAL-004. Keep torn writes and loss of acknowledged data to zeros in the
+recovery tests. The current version 1 layout remains in use.
 
 First measure concurrent commit latency and physical forces with the
 current transaction barriers. Evaluate group commit independently of

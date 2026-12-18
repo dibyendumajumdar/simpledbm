@@ -87,7 +87,7 @@ implemented fixes from scenarios still to investigate.
 | WAL-001 | Fixed | [Prepare the successor before publication](#wal-001-prepare-the-successor-before-publication). Interrupted header writes no longer leave the control files pointing at an unprepared slot. |
 | WAL-002 | Fixed | [Resume archiving after restart](#wal-002-resume-archiving-after-restart). Reconstruct the contiguous backlog, track reusable slots individually and wake writers on archive failure. |
 | WAL-003 | Fixed | [Force data and control files](#wal-003-force-data-and-control-files). Buffered storage lost acknowledged records and could lose the initial control files. |
-| WAL-004 | Read failure fixed | [Recovery at a file boundary](#recovery-at-a-file-boundary). Failed reads now stop startup before any control rewrite. Some damage beyond the persisted prefix remains ambiguous in version 1. |
+| WAL-004 | Partially fixed | [Reused slot recovery](#wal-004-reused-slot-recovery). Failed reads and invalid first-record identities stop restart. Later bytes can be indistinguishable from stale payload in version 1. |
 | WAL-005 | Fixed | [Honour explicit flush requests](#wal-005-honour-explicit-flush-requests). A legacy setting let dirty pages reach disk before their log records. |
 | WAL-006 | Fixed | [Publish only complete checkpoints](#wal-006-publish-only-complete-checkpoints). Keep the previous recovery range until the end record and all control copies have been forced. |
 | WAL-007 | Fixed | [Record framing](#recovery-at-a-file-boundary). Reject empty payloads and invalid ranges before insertion. Read existing records independently of the append buffer size. |
@@ -648,9 +648,8 @@ append again, check the physical link, force, restart and scan both ways.
 Only the active file beyond the recorded prefix can end in empty space.
 An all-zero prefix, physical EOF after a record or confirmed short zero
 padding can terminate the scan. After slot reuse a shorter logical file
-can also leave arbitrary old bytes. A different logical index there is
-treated as stale. Version 1 cannot always distinguish that case from a
-damaged index beyond the saved durable position. A matching record with
+can also leave arbitrary old bytes after its first record. A different
+logical index there is treated as stale. A matching record with
 a bad checksum, a required but missing record or a storage exception
 stops startup before it rewrites controls. A damaged final record with
 a matching identity therefore requires investigation even when its
@@ -670,6 +669,54 @@ runs with assertions enabled. The JDK 25 Maven build passed 9 common
 and 273 RSS tests. Windows denied symbolic link creation, so the storage
 test skipped that check internally. Only WAL-001 failed with the extra
 interrupted-header probe enabled.
+
+### WAL-004 Reused slot recovery
+
+At `b7f5ea59`, force file 1 and then file 2 in a single physical slot.
+The switch controls name file 2 but do not yet cover its first data
+record. Change only that record's index from 2 to 1. Restart accepted
+an empty file 2 and rewrote controls despite the successful force.
+
+**First record.** Current writers clear the 12-byte length and LSN at
+offset 17 before publishing the slot. Earlier version 1 writers replaced
+only the file header. An untouched old body therefore starts at a known
+record boundary. For a different index at this offset, require a positive
+archived index, the correct offset, a bounded nonempty record and a valid
+checksum under the stored identity. Only then treat it as an empty
+successor. Invalid candidates fail before control publication.
+`testDamagedFirstIndexInReusedSlotStopsRestart` covers old, zero and
+future indexes. `testLegacyEmptySlotWithIntactOldFirstRecord` restores
+the previous body and verifies restart, append and reverse traversal.
+An all-zero first prefix still denotes an empty file. Damage that
+reproduces that prefix can remain undetected.
+
+**Later records.** `testVersionOneCanHaveIdenticalShortAndDamagedTails`
+constructs two histories using the same one-slot WAL.
+
+1. File 1 contains a 1,300-byte payload. Reuse its slot for file 2 and
+   force an 800-byte payload at (2,17). Capture the durable files.
+   Offset 845 now falls inside file 1's old payload.
+2. Append and force a one-byte record at (2,845). In a second crash
+   image flip one index bit from 2 to 3. The original payload was chosen
+   to contain exactly these 29 bytes, including the original checksum.
+
+The test compares every durable file name and byte, including the archive
+and controls. The images differ before the bit flip and match afterwards.
+Even reconstructing the expected index and checking the checksum would
+flag the valid shorter log. Rejecting every such suffix would prevent
+some valid databases from reopening. The existing later-tail rule remains
+in place, with a risk of silently losing acknowledged work after corruption.
+
+**Design decision deferred.** To detect this loss while accepting valid
+shorter logs, preserve independent durable evidence of the required prefix.
+One option is to publish the existing control positions after forcing each
+batch and before acknowledging it. That adds control I/O and requires a
+policy for torn or divergent control copies. A native port must order
+publication and acknowledgement explicitly. No new writes, file format
+or control selection rules are introduced here.
+
+The 65 WAL crash tests passed 20 consecutive runs with assertions enabled
+on JDK 25. The targeted Maven run passed 150 RSS tests.
 
 ## WAL-003 Force data and control files
 
@@ -718,8 +765,22 @@ symbolic link creation, so the storage test skipped that check internally.
 
 ## Candidate design
 
-Keep one stable segment name per logical file index per group. Prepare the
-next segment in the background, with a small configurable reserve. A prepared
+**Recommendation for the eventual rewrite.** Allocate a fresh file for
+each successive logical file index in each group. Keep the existing
+file-index and offset LSN. Prepare one or two files ahead in the background
+as an initial reserve to keep allocation latency off the normal transaction
+path. Measure how much reserve is needed under sustained load.
+
+The [WAL-004 paired images](#wal-004-reused-slot-recovery) give a
+correctness reason to prefer this design. Require unwritten regions of
+each new file to read as zeros. No previous generation can then leave
+payload bytes at the tail. An unexpected file index in a nonzero record
+header must stop recovery. A torn append can still look like corruption,
+and an acknowledged record lost to zeros can still look unwritten.
+Distinguishing those cases reliably requires independent durable evidence.
+
+Stable names eliminate circular slot tracking, logical-to-physical
+remapping and the need to copy a sealed file just to free a slot. A prepared
 segment is empty and must never be mistaken for a valid continuation after
 restart. Define how the header, end marker, directory entry and control state
 become durable before relying on the successor. Test every intermediate state.

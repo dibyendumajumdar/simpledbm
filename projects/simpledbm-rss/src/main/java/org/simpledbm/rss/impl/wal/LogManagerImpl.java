@@ -2085,10 +2085,19 @@ public final class LogManagerImpl implements LogManager {
         if (probeTail && length == 0 && index == 0 && offset == 0) {
             return null;
         }
-        if (index != lsn.getIndex() || offset != lsn.getOffset()) {
-            if (probeTail && anchor.archivedLogIndex > 0 && index != lsn.getIndex()) {
-                return null; // Unwritten suffix of a potentially reused slot.
+        boolean legacyFirst = false;
+        if (probeTail && anchor.archivedLogIndex > 0 && index != lsn.getIndex()) {
+            if (lsn.getOffset() != FIRST_LSN.getOffset()) {
+                // A shorter file can end anywhere inside an old payload.
+                return null;
             }
+            // Older version 1 writers reset only the file header. At the
+            // first offset, stale bytes must still form a complete record
+            // from an archived file. Validate it before accepting empty EOF.
+            legacyFirst = index > 0 && index <= anchor.archivedLogIndex
+                    && offset == lsn.getOffset() && length > LOGREC_HEADER_SIZE;
+        }
+        if (!legacyFirst && (index != lsn.getIndex() || offset != lsn.getOffset())) {
             throw new LogException(new MessageInstance(m_EW0021, lsn));
         }
         // The file defines the read limit, even when the current append
@@ -2102,6 +2111,10 @@ public final class LogManagerImpl implements LogManager {
                 header.length, length - header.length);
         if (n != length - header.length) {
             throw new LogException(new MessageInstance(m_EW0025, lsn));
+        }
+        if (legacyFirst) {
+            doRead(new Lsn(index, offset), ByteBuffer.wrap(bytes));
+            return null;
         }
         return bytes;
     }

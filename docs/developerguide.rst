@@ -993,6 +993,14 @@ last data record. The next insert starts in the next logical file.
 If the Log Manager encounters a storage error during the startup scan,
 startup fails without rewriting the control files.
 
+When a log slot is reused, current writers clear the first record's
+length and LSN. Older writers could leave an intact record from an
+archived file there. Restart checks that record's identity, length and
+checksum before accepting an empty successor. Farther into a reused
+slot, stale payload bytes can look exactly like a damaged record.
+Version 1 cannot reliably detect all corruption beyond the durable
+position saved in the control file, even after a successful log flush.
+
 Shown below is an example of directly accessing a log record by its
 LSN:
 

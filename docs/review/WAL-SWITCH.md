@@ -141,8 +141,10 @@ and installs the new retention limit after forcing every control copy.
   Test a second restart before and after the first new append.
 - `scanToEof` now tracks the physical predecessor separately from
   `maxLsn`. It propagates failed reads before rewriting controls
-  (WAL-004). The version 1 format still leaves some ambiguity between
-  stale bytes in a reused slot and damage beyond the recorded prefix.
+  ([WAL-004](wal.md#wal-004-reused-slot-recovery)). At the first record
+  offset a different index requires a complete, checksum-valid record
+  from an archived file. Later offsets can fall inside old payload bytes
+  indistinguishable from damage beyond the recorded prefix.
 - Rebuild the free list from unused slots. Requeue every full slot in
   increasing logical index starting at `archivedLogIndex + 1` before
   admitting new switches. Reject gaps. Never infer archive completion

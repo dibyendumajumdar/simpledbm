@@ -1527,6 +1527,104 @@ public class TestWalCrash extends BaseTestCase {
         }
     }
 
+    private static void overwriteSlot(CrashStorage image, int offset, byte[] bytes) {
+        StorageContainer slot = image.open("./a.0");
+        try {
+            slot.write(offset, bytes, 0, bytes.length);
+            slot.flush();
+        } finally {
+            slot.close();
+        }
+    }
+
+    private CrashStorage reusedSlotImage() {
+        properties.setProperty("log.group.files", "1");
+        CrashStorage storage = formattedLog(Mode.BUFFERED);
+        LogManager log = open(storage);
+        try {
+            log.flush(append(log, 1));
+            log.flush(append(log, 2));
+            return storage.crashImage(Mode.BUFFERED);
+        } finally {
+            log.shutdown();
+        }
+    }
+
+    public void testDamagedFirstIndexInReusedSlotStopsRestart() {
+        CrashStorage original = reusedSlotImage();
+        for (int index : new int[] {1, 0, 3}) {
+            CrashStorage image = original.crashImage(Mode.BUFFERED);
+            // File 2 is durable but absent from the switch control snapshot.
+            // Change only its first record's index, leaving the checksum intact.
+            overwriteSlot(image, 17 + Integer.BYTES, new byte[] {0, 0, 0, (byte) index});
+            int before = image.history().size();
+            assertThrows(LogException.class, () -> open(image).shutdown());
+            var events = image.history();
+            for (var event : events.subList(before, events.size())) {
+                assertEquals(Operation.READ, event.operation());
+            }
+        }
+    }
+
+    public void testLegacyEmptySlotWithIntactOldFirstRecord() {
+        CrashStorage image = reusedSlotImage();
+        // Older switches replaced only the file header. Restore the entire
+        // previous body to model the cut before the first successor write.
+        var old = image.durableContents().get("./1.log");
+        old.position(17);
+        byte[] body = new byte[old.remaining()];
+        old.get(body);
+        overwriteSlot(image, 17, body);
+        LogManager recovered = open(image);
+        try {
+            assertEquals(new Lsn(1, 17), recovered.getDurableLsn());
+            recovered.flush(append(recovered, 2));
+            checkScan(recovered.getBackwardScanningReader(null), new Lsn(2, 17), new Lsn(1, 17));
+        } finally {
+            recovered.shutdown();
+        }
+    }
+
+    public void testVersionOneCanHaveIdenticalShortAndDamagedTails() {
+        properties.setProperty("log.group.files", "1");
+        CrashStorage storage = formattedLog(Mode.BUFFERED);
+        LogManager log = open(storage);
+        Lsn first = new Lsn(2, 17);
+        Lsn next = new Lsn(2, 845);
+        byte[] payload = {42};
+        // An old payload can contain any bytes. Place a future record with
+        // one index bit flipped exactly where the shorter file will end.
+        var frame = new LogManagerImpl.LogBuffer(29);
+        frame.insert(next, payload, payload.length, first);
+        frame.buffer[7] ^= 1;
+        byte[] previous = record(1);
+        int payloadStart = 17 + Integer.BYTES + 2 * Lsn.SIZE;
+        System.arraycopy(frame.buffer, 0, previous, next.getOffset() - payloadStart, frame.buffer.length);
+        CrashStorage shorter;
+        CrashStorage damaged;
+        try {
+            log.flush(log.insert(previous, previous.length));
+            assertEquals(first, log.insert(new byte[800], 800));
+            log.flush(first);
+            shorter = storage.crashImage(Mode.BUFFERED);
+            assertEquals(next, log.insert(payload, payload.length));
+            log.flush(next);
+            assertEquals(next, log.getDurableLsn());
+            damaged = storage.crashImage(Mode.BUFFERED);
+        } finally {
+            log.shutdown();
+        }
+        assertFalse(shorter.durableContents().equals(damaged.durableContents()));
+        overwriteSlot(damaged, next.getOffset() + 7, new byte[] {3});
+        assertEquals(shorter.durableContents(), damaged.durableContents());
+        LogManager recovered = open(shorter);
+        try {
+            assertEquals(first, recovered.getDurableLsn());
+        } finally {
+            recovered.shutdown();
+        }
+    }
+
     public void testShorterRecordInReusedSlot() {
         properties.setProperty("log.group.files", "2");
         CrashStorage storage = formattedLog(Mode.BUFFERED);

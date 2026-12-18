@@ -31,6 +31,7 @@
  */
 package org.simpledbm.rss.impl.wal;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -85,6 +86,13 @@ final class CrashStorage implements StorageContainerFactory {
 
     synchronized List<Event> history() {
         return List.copyOf(completed);
+    }
+
+    synchronized Map<String, ByteBuffer> durableContents() {
+        Map<String, ByteBuffer> snapshot = new HashMap<>();
+        files.forEach((name, file) ->
+                snapshot.put(name, ByteBuffer.wrap(file.durable).asReadOnlyBuffer()));
+        return snapshot;
     }
 
     public void init() {}
