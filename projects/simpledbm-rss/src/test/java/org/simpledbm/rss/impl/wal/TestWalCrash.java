@@ -63,6 +63,11 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertThrows;
 
 public class TestWalCrash extends BaseTestCase {
+    /** Run a real cleaner pass at a deterministic point in a recovery test. */
+    public static void runArchiveCleaner(LogManager log) {
+        new LogManagerImpl.ArchiveCleaner((LogManagerImpl) log).run();
+    }
+
     private final Properties properties = new Properties();
 
     public void testDefaultFlushSchedule() {

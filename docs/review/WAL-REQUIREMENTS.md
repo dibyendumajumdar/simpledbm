@@ -2,7 +2,7 @@
 
 [RSS review plan](REVIEW-PLAN.md) | [WAL findings and design options](wal.md)
 
-Updated 18 December 2026 after WAL-014. The [remaining work](#remaining-work) is the proposed review
+Updated 18 December 2026 after TX-006. The [remaining work](#remaining-work) is the proposed review
 order. [R1–R7](#contract) remain the acceptance baseline for the Java
 implementation and a future native port.
 
@@ -43,16 +43,10 @@ Storage stalls and fairness remain open. Define a deadline or cancellation
 policy if a caller must have a bounded wait even when storage stops making
 progress.
 
-**Transaction recovery (R4–R6).** With the transaction manager,
-crash after durable prepare and before end. Define the outcome of
-that local transaction and its pending actions. Keep both forces
-until this is settled. Any relaxed commit mode needs a separate
-policy and recovery tests. Interleave a long transaction and a dirty
-page across a checkpoint and cleanup. Restart again during undo
-after a compensation record is forced. Verify page contents,
-predecessor links and exactly-once effects of deferred actions.
-Reuse the [transaction cases](tx.md#follow-ups-and-portability) and
-the [integration matrix](#acceptance-tests) below.
+**Transaction recovery (R4-R6).** [TX-006](tx.md#tx-006-incomplete-local-prepare)
+covers the local commit decision, archive cleanup during a long transaction,
+and repeated restart during undo. Both commit forces remain in place.
+Any relaxed commit mode needs a separate policy and recovery tests.
 
 ### Recovery limits and storage decisions
 
@@ -198,8 +192,11 @@ end markers must stay out of the logical stream.
   barrier. [WAL-005](wal.md#wal-005-honour-explicit-flush-requests) treats the legacy
   `log.disableFlushRequests` option as a no-op and warns on true.
 - Preserve the current transaction protocol. A logged commit normally
-  forces prepare and then end. Abort forces its abort record before
-  undo. Partial rollback requests a flush through the last transaction
+  forces prepare and then end. A local prepare without a decision is
+  rolled back on restart. Recovery logs abort before any compensation
+  or rollback end so another restart cannot commit abandoned actions.
+  A live abort forces its abort record before undo.
+  Partial rollback requests a flush through the last transaction
   record. Read-only transactions without pending actions avoid commit
   logging. Group commit can share forces across transactions. Combining
   one transaction's two barriers requires separate recovery evidence.
@@ -309,7 +306,7 @@ provides the required guarantees.
 | Framing and reads, R1–R2 | Mutate input after return. Check empty log, invalid ranges, exact fit, one byte over, marker in a separate buffer, reopen with smaller buffers, and both scan directions across several switches. | `TestWalContract`, `TestLsn`, `TestLogManager`, WAL-007 |
 | Concurrent force, R2–R3 | Pause before force, append another batch, fill the pool and fail or complete I/O. Only satisfied waiters succeed. Reopen after each successful barrier. | WAL-003, WAL-009, WAL-011, WAL-014 |
 | Page ordering, R3–R4 | Stall or fail a force before eviction, cleaning and direct formatting. Test allocation errors and restart with a missing extent. No dependent page can reach durable storage first, including with explicit flush suppression configured. | [BM-001](bm.md), [PM](pm.md), [FSM](fsm.md), WAL-005, WAL-008 |
-| Transaction history, R4–R5 | Interleave transactions, rollback before force, switch between prepare and end, and restart during undo. Verify predecessor chains and deferred actions. Resolve prepare-only outcome in the transaction review. | [TX-002 and TX-003](tx.md), [container drop and ID reuse](fsm.md#container-recovery) |
+| Transaction history, R4–R5 | Interleave transactions, rollback before force, switch between prepare and end, and restart during undo. Verify predecessor chains and deferred actions. | [TX-006](tx.md#tx-006-incomplete-local-prepare), [TX-002 and TX-003](tx.md), [container drop and ID reuse](fsm.md#container-recovery) |
 | Checkpoint, R5–R6 | Keep a long transaction and an older dirty page. Switch between B and E. Run cleanup before and after publication, including E already forced. Test pinned clean and dirty pages and redo with no dirty pages. | [BM-004 and BM-007](bm.md), [TX-001](tx.md), WAL-006 |
 | Partial writes, R4–R7 | Write selected siblings or maps, switch at allocation or link boundaries, and restart twice. Check keys, row bytes, slot reuse, allocation and compensation. | [B-tree restart](im.md#restart-coverage), [tuple restart](tuple.md#restart-coverage), [FSM extension](fsm.md) |
 | Switch and corruption, R5–R7 | Interrupt each header, control copy and archive transition. Restart with no free slot. Stall a reader across cleanup. Inject short reads, stale checksums, missing files and failure in one group. No silent truncation or reuse of required history. | WAL-001, WAL-002, WAL-004, WAL-013 |

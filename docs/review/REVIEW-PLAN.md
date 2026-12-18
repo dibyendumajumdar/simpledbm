@@ -24,12 +24,12 @@ then link it in the table and update its status as work progresses.
 | 5 | `sp` | Slotted pages. Slot reuse, compaction and free space accounting | [sp.md](sp.md) | First pass complete, follow-ups recorded |
 | 6 | `locking` | Lock compatibility, conversions, timeouts and deadlock detection | [locking.md](locking.md) | First pass complete, follow-ups recorded |
 | 7 | `bm` | Buffer pinning, eviction, dirty pages and write-ahead ordering | [bm.md](bm.md) | First pass complete, follow-ups recorded |
-| 8 | `tx` | Transaction and module registries, logging, rollback, checkpoints and recovery | [tx.md](tx.md) | First pass complete, follow-ups recorded |
+| 8 | `tx` | Transaction and module registries, logging, rollback, checkpoints and recovery | [tx.md](tx.md) | [TX-006](tx.md#tx-006-incomplete-local-prepare) fixed. Local prepare without a decision rolls back. |
 | 9 | `fsm` | Free space maps, allocation, deallocation and recovery | [fsm.md](fsm.md) | First pass complete, follow-ups recorded |
 | 10 | `loc` | Shared location API and factory contracts | [loc.md](loc.md) | First pass complete, index follow-up recorded |
 | 11 | `im` | Index API and B-tree implementation. Search, splits, merges, scans and recovery | [im.md](im.md) | Four passes complete, follow-ups recorded |
 | 12 | `tuple` | Tuple storage, updates, deletion, scans and recovery | [tuple.md](tuple.md) | Three passes complete, follow-ups recorded |
-| 13 | `wal` | Verify the current WAL against the contract and benchmark any proposed replacement | [Remaining work](WAL-REQUIREMENTS.md#remaining-work) and [review](wal.md) | [WAL-014](wal.md#wal-014-bounded-append-buffers) fixed. Next is [transaction recovery](WAL-REQUIREMENTS.md#next-correctness-pass). |
+| 13 | `wal` | Verify the current WAL against the contract and benchmark any proposed replacement | [Remaining work](WAL-REQUIREMENTS.md#remaining-work) and [review](wal.md) | [WAL-014](wal.md#wal-014-bounded-append-buffers) and transaction recovery covered. Next are [recovery limits](WAL-REQUIREMENTS.md#recovery-limits-and-storage-decisions). |
 
 [Server shutdown](main.md) was checked as part of WAL-012.
 

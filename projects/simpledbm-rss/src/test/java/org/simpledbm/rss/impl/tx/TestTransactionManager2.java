@@ -31,6 +31,8 @@
  */
 package org.simpledbm.rss.impl.tx;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.util.ArrayList;
@@ -84,6 +86,7 @@ import org.simpledbm.rss.api.tx.TransactionManager;
 import org.simpledbm.rss.api.tx.TransactionalModuleRegistry;
 import org.simpledbm.rss.api.tx.Undoable;
 import org.simpledbm.rss.api.wal.LogManager;
+import org.simpledbm.rss.api.wal.LogReader;
 import org.simpledbm.rss.api.wal.Lsn;
 import org.simpledbm.rss.impl.bm.BufferManagerImpl;
 import org.simpledbm.rss.impl.latch.LatchFactoryImpl;
@@ -93,6 +96,9 @@ import org.simpledbm.rss.impl.pm.PageManagerImpl;
 import org.simpledbm.rss.impl.st.FileStorageContainerFactory;
 import org.simpledbm.rss.impl.st.StorageManagerImpl;
 import org.simpledbm.rss.impl.wal.LogFactoryImpl;
+import org.simpledbm.rss.impl.wal.TestWalCrash;
+
+import static org.junit.Assert.assertThrows;
 
 public class TestTransactionManager2 extends BaseTestCase {
 
@@ -1198,6 +1204,7 @@ public class TestTransactionManager2 extends BaseTestCase {
         final StorageContainerFactory files;
         final StorageManager storage;
         final LogManager wal;
+        final LoggableFactory records;
         final BufferManager buffers;
         final TransactionManagerImpl manager;
         final OneBitMgr bits;
@@ -1205,6 +1212,10 @@ public class TestTransactionManager2 extends BaseTestCase {
         int interruptAt;
 
         RestartStore(Properties p, boolean create) {
+            this(p, create, null);
+        }
+
+        RestartStore(Properties p, boolean create, Class<?> stopAfter) {
             files = new FileStorageContainerFactory(platform, p);
             LogFactoryImpl logs = new LogFactoryImpl(platform, files, p);
             if (create) {
@@ -1219,9 +1230,10 @@ public class TestTransactionManager2 extends BaseTestCase {
                 public Class<?> getType() { return TestAction.class; }
                 public Object newInstance(ByteBuffer bb) { return new TestAction(bb); }
             });
-            wal = logs.getLog();
+            records = new LoggableFactoryImpl(platform, objects, p);
+            LogManager real = logs.getLog();
+            wal = stopAfter == null ? real : interruptAfter(real, records, stopAfter);
             buffers = new BufferManagerImpl(platform, wal, pages, 3, 11);
-            LoggableFactory records = new LoggableFactoryImpl(platform, objects, p);
             TransactionalModuleRegistry modules = new TransactionalModuleRegistryImpl(platform, p);
             LockManager locks = new LockManagerFactoryImpl(platform, p).create(latches, p);
             manager = new TransactionManagerImpl(platform, wal, files, storage,
@@ -1269,6 +1281,33 @@ public class TestTransactionManager2 extends BaseTestCase {
                 storage.shutdown();
             }
         }
+    }
+
+    // Interrupt the caller immediately after a real force, before it can
+    // append another record. For the CLR cut, force the inserted record
+    // before undo can apply it to the cached page.
+    private static LogManager interruptAfter(LogManager real, LoggableFactory records,
+            Class<?> stopAfter) {
+        return (LogManager) Proxy.newProxyInstance(LogManager.class.getClassLoader(),
+                new Class<?>[] { LogManager.class }, (proxy, method, args) -> {
+                    Object result;
+                    try {
+                        result = method.invoke(real, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                    if (method.getName().equals("insert") && stopAfter == Compensation.class
+                            && records.getInstance(real.read((Lsn) result)) instanceof Compensation) {
+                        real.flush((Lsn) result);
+                        throw new InterruptedAction();
+                    }
+                    if (method.getName().equals("flush") && args != null && args[0] instanceof Lsn lsn
+                            && stopAfter.isInstance(records.getInstance(real.read(lsn)))) {
+                        assertEquals(lsn, real.getDurableLsn());
+                        throw new InterruptedAction();
+                    }
+                    return result;
+                });
     }
 
     private static final class InterruptedAction extends RuntimeException {
@@ -1347,6 +1386,176 @@ public class TestTransactionManager2 extends BaseTestCase {
                     Transaction reader = db.begin();
                     assertEquals("winner on restart " + restart, 17, db.bits.getBit(reader, 0));
                     assertEquals("loser on restart " + restart, 0, db.bits.getBit(reader, 1));
+                    reader.commit();
+                }
+            }
+        } finally {
+            new FileStorageContainerFactory(platform, p).drop();
+        }
+    }
+
+    private void checkpointPast(RestartStore db, int file) {
+        for (int n = 0; n < 10; n++) {
+            db.manager.checkpoint();
+            if (db.wal.getCheckpointLsn().getIndex() > file) {
+                return;
+            }
+        }
+        fail("Checkpoint did not advance past file " + file);
+    }
+
+    public void testRestartAfterArchiveCleanup() throws Exception {
+        Properties p = restartProperties();
+        p.setProperty("log.file.size", "512");
+        p.setProperty("log.group.files", "1");
+        p.setProperty("log.flush.interval", "3600");
+        try {
+            try (RestartStore db = new RestartStore(p, true)) {
+                // One slot guarantees each predecessor is archived before reuse.
+                checkpointPast(db, 1);
+                Transaction loser = db.begin();
+                db.bits.changeBit(loser, 0, 17);
+                Lsn first = loser.getLastLsn();
+                db.buffers.writeBuffers();
+                Transaction winner = db.begin();
+                db.bits.changeBit(winner, 2, 23);
+                winner.commit();
+                checkpointPast(db, first.getIndex());
+                assertEquals(first, db.wal.getOldestInterestingLsn());
+                assertTrue(db.files.exists("./1.log"));
+                TestWalCrash.runArchiveCleaner(db.wal);
+                assertFalse(db.files.exists("./1.log"));
+                assertTrue(db.files.exists("./" + first.getIndex() + ".log"));
+                db.bits.changeBit(loser, 1, 42);
+                Loggable last = db.records.getInstance(db.wal.read(loser.getLastLsn()));
+                assertEquals(first, last.getPrevTrxLsn());
+            }
+            for (int pass = 1; pass <= 2; pass++) {
+                try (RestartStore db = new RestartStore(p, false)) {
+                    Transaction reader = db.begin();
+                    assertEquals(0, db.bits.getBit(reader, 0));
+                    assertEquals(0, db.bits.getBit(reader, 1));
+                    assertEquals(23, db.bits.getBit(reader, 2));
+                    reader.commit();
+                }
+            }
+        } finally {
+            new FileStorageContainerFactory(platform, p).drop();
+        }
+    }
+
+    public void testRestartAfterLocalPrepare() throws Exception {
+        checkLocalPrepare(true, null);
+    }
+
+    public void testRestartDuringPreparedUndo() throws Exception {
+        checkLocalPrepare(true, Compensation.class);
+    }
+
+    public void testRestartAfterPreparedAbortEnd() throws Exception {
+        checkLocalPrepare(false, TransactionManagerImpl.TrxEnd.class);
+    }
+
+    private void checkLocalPrepare(boolean updates, Class<?> recoveryCut) throws Exception {
+        Properties p = restartProperties();
+        p.setProperty("log.flush.interval", "3600");
+        Lsn prepare;
+        Lsn first = new Lsn();
+        try {
+            try (RestartStore db = new RestartStore(p, true, TransactionManagerImpl.TrxPrepare.class)) {
+                db.storage.register(2, db.files.create("second"));
+                Transaction trx = db.begin();
+                if (updates) {
+                    db.bits.changeBit(trx, 0, 17);
+                    first = trx.getLastLsn();
+                    db.buffers.writeBuffers();
+                }
+                db.manager.checkpoint();
+                if (updates) {
+                    db.bits.changeBit(trx, 1, 42);
+                }
+                trx.schedulePostCommitAction(new TestAction(2));
+                assertThrows(InterruptedAction.class, trx::commit);
+                prepare = db.wal.getDurableLsn();
+                assertEquals(prepare, db.wal.getMaxLsn());
+                assertTrue(db.actions.isEmpty());
+            }
+            if (recoveryCut != null) {
+                assertThrows(InterruptedAction.class, () -> {
+                    try (RestartStore ignored = new RestartStore(p, false, recoveryCut)) {
+                        fail("Recovery did not reach " + recoveryCut);
+                    }
+                });
+            }
+            for (int pass = 1; pass <= 2; pass++) {
+                try (RestartStore db = new RestartStore(p, false)) {
+                    assertTrue(db.actions.isEmpty());
+                    assertNotNull(db.storage.getInstance(2));
+                    checkAbortChain(db, prepare, first);
+                    Transaction reader = db.begin();
+                    assertEquals("pre-checkpoint update", 0, db.bits.getBit(reader, 0));
+                    assertEquals("post-checkpoint update", 0, db.bits.getBit(reader, 1));
+                    reader.commit();
+                }
+            }
+        } finally {
+            new FileStorageContainerFactory(platform, p).drop();
+        }
+    }
+
+    private void checkAbortChain(RestartStore db, Lsn prepare, Lsn first) {
+        LogReader reader = db.wal.getForwardScanningReader(prepare);
+        try {
+            Loggable previous = db.records.getInstance(reader.getNext());
+            assertTrue(previous instanceof TransactionManagerImpl.TrxPrepare);
+            Loggable abort = db.records.getInstance(reader.getNext());
+            assertTrue(abort instanceof TransactionManagerImpl.TrxAbort);
+            assertEquals(prepare, abort.getPrevTrxLsn());
+            previous = abort;
+            if (!first.isNull()) {
+                // Restart after the first CLR must resume at the earlier
+                // update, without compensating the later update twice.
+                for (int index = 1; index >= 0; index--) {
+                    BitMgrLogCLR clr = (BitMgrLogCLR) db.records.getInstance(reader.getNext());
+                    assertEquals(index, clr.getIndex());
+                    assertEquals(previous.getLsn(), clr.getPrevTrxLsn());
+                    assertEquals(index == 1 ? first : new Lsn(), clr.getUndoNextLsn());
+                    previous = clr;
+                }
+            }
+            Loggable end = db.records.getInstance(reader.getNext());
+            assertTrue(end instanceof TransactionManagerImpl.TrxEnd);
+            assertEquals(previous.getLsn(), end.getPrevTrxLsn());
+        } finally {
+            reader.close();
+        }
+    }
+
+    public void testRestartAfterCommitEndAcrossSwitch() throws Exception {
+        Properties p = restartProperties();
+        // Prepare plus its action fits, but the following End needs a new file.
+        p.setProperty("log.file.size", "224");
+        p.setProperty("log.group.files", "1");
+        try {
+            try (RestartStore db = new RestartStore(p, true, TransactionManagerImpl.TrxEnd.class)) {
+                db.storage.register(2, db.files.create("second"));
+                db.manager.checkpoint();
+                Transaction trx = db.begin();
+                db.bits.changeBit(trx, 0, 17);
+                trx.schedulePostCommitAction(new TestAction(2));
+                assertThrows(InterruptedAction.class, trx::commit);
+                Lsn end = db.wal.getDurableLsn();
+                Loggable record = db.records.getInstance(db.wal.read(end));
+                assertTrue(record instanceof TransactionManagerImpl.TrxEnd);
+                assertEquals(end.getIndex() - 1, record.getPrevTrxLsn().getIndex());
+                assertTrue(db.actions.isEmpty());
+            }
+            for (int pass = 1; pass <= 2; pass++) {
+                try (RestartStore db = new RestartStore(p, false)) {
+                    assertEquals(pass == 1 ? List.of(2) : List.of(), db.actions);
+                    assertNull(db.storage.getInstance(2));
+                    Transaction reader = db.begin();
+                    assertEquals(17, db.bits.getBit(reader, 0));
                     reader.commit();
                 }
             }
@@ -1457,6 +1666,11 @@ public class TestTransactionManager2 extends BaseTestCase {
         suite.addTest(new TestTransactionManager2("testBitMgrSingleThreadRestart"));
         suite.addTest(new TestTransactionManager2("testTrxLocking"));
         suite.addTest(new TestTransactionManager2("testRestartPinnedPage"));
+        suite.addTest(new TestTransactionManager2("testRestartAfterArchiveCleanup"));
+        suite.addTest(new TestTransactionManager2("testRestartAfterLocalPrepare"));
+        suite.addTest(new TestTransactionManager2("testRestartDuringPreparedUndo"));
+        suite.addTest(new TestTransactionManager2("testRestartAfterPreparedAbortEnd"));
+        suite.addTest(new TestTransactionManager2("testRestartAfterCommitEndAcrossSwitch"));
         suite.addTest(new TestTransactionManager2("testRestartPostCommitActions"));
         suite.addTest(new TestTransactionManager2("testContainerOpenExcludesCheckpoint"));
         suite.addTest(new TestTransactionManager2("testRestartOpenBeforePageUpdate"));

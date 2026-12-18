@@ -35,8 +35,9 @@ transaction's last LSN.
 
 Group commit can share work across callers. The second request from one
 commit follows completion of the first. Measure physical forces per commit
-alongside latency. The [transaction review](tx.md#follow-ups-and-portability)
-retained both barriers pending a restart test between prepare and end.
+alongside latency. [TX-006](tx.md#tx-006-incomplete-local-prepare)
+retains both barriers. Restart rolls back an incomplete local prepare
+and completes outstanding actions after a durable commit end.
 Commit holds the transaction manager latch in shared mode, so the writer
 must be able to finish without taking that latch exclusively.
 

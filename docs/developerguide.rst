@@ -2163,7 +2163,16 @@ non-page work since the checkpoint when choosing where redo starts.
 A container open can precede the first page update. A transaction
 can also commit with pending actions when the dirty page list is empty.
 
-The prepare record lists the transaction's post-commit actions.
+For a logged local transaction, prepare records the intended post-commit
+actions. Commit forces prepare and then forces the transaction end record.
+If restart finds prepare alone, it discards the pending actions, records
+an abort and rolls back the updates. The abort distinguishes the end of
+rollback from a successful commit if recovery itself is interrupted.
+
+Once the commit end record is durable, recovery preserves the updates
+and completes outstanding actions, even if the caller never received
+confirmation. A failed commit call alone cannot establish the outcome.
+
 Each separately logged action confirms completion, identified by
 transaction ID and action ID. At the transaction end record, redo
 performs only the remaining actions and logs their completion. An

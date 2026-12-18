@@ -125,14 +125,58 @@ insert directly. This avoids requiring a recursive latch in a native port.
 serialization and verifies that another thread cannot acquire the
 exclusive checkpoint latch. [WAL-006](wal.md#wal-006-publish-only-complete-checkpoints) covers publication after insertion.
 
+## TX-006 Incomplete local prepare
+
+**High, fixed.** A crash after forcing prepare but before inserting end
+left the transaction in the prepared state. Restart excluded it from undo
+and never performed the deferred actions. The regression test recovered
+17 in a byte whose original value was zero.
+
+SimpleDBM supports local transactions. The post-commit action contract
+and the commit path identify the end following prepare as the commit
+point. Both existing forces remain in place.
+
+| Durable history at restart | Recovery |
+| --- | --- |
+| Prepare without a decision | Append abort, discard pending actions and undo outstanding changes. |
+| Prepare then abort | Resume rollback using the undo chain. An end after abort completes rollback. |
+| Prepare then commit end | Retain the updates and complete outstanding actions. |
+
+Analysis waits until it has scanned the durable prefix before resolving
+outstanding prepares. It links the abort to the last transaction record
+and preserves the next undo LSN. A subsequent compensation or end force
+covers the abort. This ordering also matters for an action-only transaction.
+Writing end alone could turn a rollback into a commit on a second restart.
+Distributed prepare would require a separate decision protocol.
+
+Five tests in `TestTransactionManager2` exercise these boundaries.
+
+- Interrupt the real prepare force immediately after it returns. Recover
+  an update already on disk and another present only in the WAL.
+- Interrupt recovery after forcing the first compensation record, before
+  changing the page. Check both compensation records, their predecessor
+  links and the undo-next chain after two further restarts.
+- Interrupt an action-only rollback after its end force. Check that the
+  scheduled container removal never runs.
+- Put prepare and commit end in adjacent files. Interrupt after forcing
+  end. Check that the update survives and the pending action runs once
+  across two restarts. A crash between an effect and its completion record
+  still requires an idempotent action.
+- Interleave a long transaction and a committed dirty update on the same
+  page. Run the archive cleaner after a checkpoint with a one-slot WAL.
+  Verify that obsolete history disappears, the undo predecessor survives,
+  and recovery preserves the committed byte.
+
+These are controlled interruptions with a real file-backed WAL and
+discarded page caches. They do not simulate torn writes or power loss.
+For a native port, preserve the ordering of abort before compensation
+and end. Release abandoned actions only for the affected transaction.
+
 ## Follow-ups and portability
 
-- Keep the prepare and end flushes pending a test of failure between
-  them. Restart excludes prepared transactions from undo and clears the
-  transaction table after recovery. Decide how a durable prepare without
-  end should resolve for local transactions before changing the protocol.
-  [WAL-005](wal.md#wal-005-honour-explicit-flush-requests) keeps both flushes active even
-  when a legacy configuration requests suppression.
+- [WAL-005](wal.md#wal-005-honour-explicit-flush-requests) keeps both
+  commit forces active. Any proposal to combine them needs its own
+  failure tests and measurements.
 - [FSM-005 and FSM-006](fsm.md#container-recovery) cover interrupted
   physical deletion, completed drops, ID reuse and bootstrap page redo.
 - The [index restart tests](im.md#restart-coverage) now take a checkpoint

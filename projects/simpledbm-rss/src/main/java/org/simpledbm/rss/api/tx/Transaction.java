@@ -141,6 +141,9 @@ public interface Transaction {
 
     /**
      * Commits the transaction. All locks held by the transaction are released.
+     * For a logged local commit, restart requires a durable transaction end
+     * following prepare. A prepare alone is rolled back. Failure to return
+     * from commit does not establish whether the end record reached storage.
      */
     public void commit();
 

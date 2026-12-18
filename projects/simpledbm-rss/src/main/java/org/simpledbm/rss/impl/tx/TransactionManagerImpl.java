@@ -1255,6 +1255,17 @@ public final class TransactionManagerImpl implements TransactionManager {
                 break;
             }
         }
+        // Only a local prepare still outstanding at the durable tail loses.
+        // Record the abort before any rollback End, including an action-only
+        // transaction with no undo chain. Otherwise a second crash could make
+        // that End look like a commit and replay the abandoned actions.
+        for (TransactionImpl trx : trxTable) {
+            if (trx.state == TrxState.TRX_PREPARED) {
+                trx.logAbort();
+                trx.state = TrxState.TRX_UNPREPARED;
+                discardPostCommitActions(trx.trxId);
+            }
+        }
         deleteUnpreparedNullTransactions();
         redoLsn = getMinimumRecoveryLsn(dirtyPages);
         if (!nonPageLsn.isNull() && (redoLsn.isNull() || nonPageLsn.compareTo(redoLsn) < 0)) {
@@ -1702,10 +1713,6 @@ public final class TransactionManagerImpl implements TransactionManager {
 
         restartUndo();
 
-        /*
-         * TODO:
-         * ARIES: re-acquire locks for prepared transactions (only if supporting distributed trx)
-         */
         writeCheckpoint();
 
         /*
@@ -2591,6 +2598,17 @@ public final class TransactionManagerImpl implements TransactionManager {
             doAbort();
         }
 
+        // Preserve undoNextLsn. A live abort forces this record immediately.
+        // During restart any later CLR or End force also covers the abort.
+        private Lsn logAbort() {
+            TrxAbort abort = new TrxAbort(0, TransactionManagerImpl.TYPE_TRXABORT);
+            abort.setTrxId(trxId);
+            abort.setPrevTrxLsn(lastLsn);
+            Lsn lsn = getTrxmgr().doLogInsert(abort);
+            registerLsn(abort, lsn);
+            return lsn;
+        }
+
         /**
          * Aborts the transaction. The intention to abort is recorded first via
          * the TrxAbort log record, changes are then rolled back, the
@@ -2615,17 +2633,7 @@ public final class TransactionManagerImpl implements TransactionManager {
                  * Optimise for readonly transactions
                  */
                 if (!lastLsn.isNull() || !postCommitActions.isEmpty()) {
-                    /*
-                     * First write the Abort log record.
-                     */
-                    TrxAbort abortLogRec = new TrxAbort(0,
-                            TransactionManagerImpl.TYPE_TRXABORT);
-
-                    abortLogRec.setTrxId(trxId);
-                    abortLogRec.setPrevTrxLsn(lastLsn);
-                    Lsn myLsn = getTrxmgr().doLogInsert(abortLogRec);
-                    registerLsn(abortLogRec, myLsn);
-                    getTrxmgr().logmgr.flush(myLsn);
+                    getTrxmgr().logmgr.flush(logAbort());
                 }
                 state = TrxState.TRX_UNPREPARED;
                 /*
