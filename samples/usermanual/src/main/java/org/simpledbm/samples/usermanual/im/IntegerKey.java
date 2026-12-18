@@ -2,7 +2,7 @@ package org.simpledbm.samples.usermanual.im;
 
 import java.nio.ByteBuffer;
 
-import org.simpledbm.rss.api.im.IndexKey;
+import org.simpledbm.common.api.key.IndexKey;
 
 public class IntegerKey implements IndexKey {
 
@@ -28,6 +28,11 @@ public class IntegerKey implements IndexKey {
 		this.value = value;
 	}
 	
+	@Override
+	public IntegerKey cloneIndexKey() {
+		return new IntegerKey(statusByte, value);
+	}
+
 	public int getValue() {
 		if (statusByte != VALUE_FIELD) {
 			throw new IllegalStateException("Value has not been set");

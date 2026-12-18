@@ -19,12 +19,10 @@
  */
 package org.simpledbm.integrationtests.btree;
 
-import java.util.Properties;
 import java.util.Vector;
 
 import junit.framework.TestCase;
 
-import org.simpledbm.common.util.logging.Logger;
 
 public abstract class BaseTestCase extends TestCase {
 
@@ -48,10 +46,6 @@ public abstract class BaseTestCase extends TestCase {
         super.setUp();
         db = new BTreeDatabase(true);
         threadFailureExceptions = new Vector<ThreadFailure>();
-        Properties properties = new Properties();
-        properties.setProperty("logging.properties.file", "classpath:simpledbm.logging.properties");
-        properties.setProperty("logging.properties.type", "log4j");
-        Logger.configure(properties);
     }
 
     @Override

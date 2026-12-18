@@ -25,8 +25,8 @@ import org.simpledbm.rss.api.im.IndexContainer;
 import org.simpledbm.rss.api.im.IndexScan;
 import org.simpledbm.rss.api.loc.LocationFactory;
 import org.simpledbm.rss.api.locking.LockDuration;
-import org.simpledbm.rss.api.locking.LockMode;
-import org.simpledbm.rss.api.tx.IsolationMode;
+import org.simpledbm.common.api.locking.LockMode;
+import org.simpledbm.common.api.tx.IsolationMode;
 import org.simpledbm.rss.api.tx.Transaction;
 import org.simpledbm.typesystem.api.Row;
 

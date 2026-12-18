@@ -1,7 +1,9 @@
 package org.simpledbm.samples.usermanual.im;
 
-import org.simpledbm.rss.api.im.IndexKey;
-import org.simpledbm.rss.api.im.IndexKeyFactory;
+import java.nio.ByteBuffer;
+
+import org.simpledbm.common.api.key.IndexKey;
+import org.simpledbm.common.api.key.IndexKeyFactory;
 
 public class IntegerKeyFactory implements IndexKeyFactory {
 
@@ -17,4 +19,17 @@ public class IntegerKeyFactory implements IndexKeyFactory {
 		return IntegerKey.createNullKey();
 	}
 
+	@Override
+	public IndexKey newIndexKey(int containerId, ByteBuffer bb) {
+		IntegerKey key = new IntegerKey();
+		key.retrieve(bb);
+		return key;
+	}
+
+	@Override
+	public IndexKey parseIndexKey(int containerId, String s) {
+		IntegerKey key = new IntegerKey();
+		key.parseString(s);
+		return key;
+	}
 }

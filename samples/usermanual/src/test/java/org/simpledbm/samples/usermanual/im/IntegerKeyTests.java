@@ -1,8 +1,10 @@
 package org.simpledbm.samples.usermanual.im;
 
+import java.nio.ByteBuffer;
+
 import junit.framework.TestCase;
 
-import org.simpledbm.rss.api.im.IndexKeyFactory;
+import org.simpledbm.common.api.key.IndexKeyFactory;
 
 public class IntegerKeyTests extends TestCase {
 
@@ -12,6 +14,20 @@ public class IntegerKeyTests extends TestCase {
 
 	public IntegerKeyTests(String name) {
 		super(name);
+	}
+
+	public void testKeyFactoryRoundTrip() {
+		IndexKeyFactory factory = new IntegerKeyFactory();
+		for (String text : new String[] { "<NULL>", "<MINKEY>", "-42", "<MAXKEY>" }) {
+			var key = factory.parseIndexKey(1, text);
+			assertEquals(text, key.toString());
+			var copy = key.cloneIndexKey();
+			assertNotSame(key, copy);
+			assertEquals(key, copy);
+			ByteBuffer buffer = ByteBuffer.allocate(key.getStoredLength());
+			key.store(buffer);
+			assertEquals(key, factory.newIndexKey(1, buffer.flip()));
+		}
 	}
 
 	public void testCase1() {

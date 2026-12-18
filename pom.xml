@@ -35,14 +35,18 @@
         </license>
     </licenses>
     <modules>
-        <module>../projects/simpledbm-common</module>
-        <module>../projects/simpledbm-typesystem</module>
-        <module>../projects/simpledbm-rss</module>
-        <module>../projects/simpledbm-database</module>
-        <module>../projects/simpledbm-network-framework</module>
-        <module>../projects/simpledbm-network-common</module>
-        <module>../projects/simpledbm-network-server</module>
-        <module>../projects/simpledbm-network-client</module>
+        <module>projects/simpledbm-common</module>
+        <module>projects/simpledbm-typesystem</module>
+        <module>projects/simpledbm-rss</module>
+        <module>projects/simpledbm-database</module>
+        <module>projects/simpledbm-network-framework</module>
+        <module>projects/simpledbm-network-common</module>
+        <module>projects/simpledbm-network-server</module>
+        <module>projects/simpledbm-network-client</module>
+        <module>samples/btreedemo</module>
+        <module>samples/simpledbm-integration-tests</module>
+        <module>samples/tupledemo</module>
+        <module>samples/usermanual</module>
     </modules>
     <distributionManagement>
         <repository>
@@ -100,6 +104,11 @@
                 <artifactId>junit</artifactId>
                 <version>4.13.2</version>
                 <scope>test</scope>
+            </dependency>
+            <dependency>
+                <groupId>net.java.dev.swing-layout</groupId>
+                <artifactId>swing-layout</artifactId>
+                <version>1.0.1</version>
             </dependency>
         </dependencies>
     </dependencyManagement>

@@ -11,8 +11,12 @@ The development branch requires **Java 25** to build and run. Set `JAVA_HOME`
 to a JDK 25 installation and run Maven 3.9 from the repository root.
 
 ```sh
-mvn -f build/pom.xml verify
+mvn verify
 ```
+
+Open the root `pom.xml` as a Maven project in your IDE and select JDK 25
+for both the project and Maven. The libraries and samples resolve against
+each other in the workspace without a separate `mvn install`.
 
 Applications on older Java versions can continue using their existing
 SimpleDBM release. See the [build instructions](docs/overview.rst#build-instructions)

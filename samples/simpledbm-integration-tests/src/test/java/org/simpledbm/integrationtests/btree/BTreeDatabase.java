@@ -29,8 +29,8 @@ import org.simpledbm.rss.api.im.IndexScan;
 import org.simpledbm.rss.api.loc.Location;
 import org.simpledbm.rss.api.loc.LocationFactory;
 import org.simpledbm.rss.api.locking.LockDuration;
-import org.simpledbm.rss.api.locking.LockMode;
-import org.simpledbm.rss.api.tx.IsolationMode;
+import org.simpledbm.common.api.locking.LockMode;
+import org.simpledbm.common.api.tx.IsolationMode;
 import org.simpledbm.rss.api.tx.Savepoint;
 import org.simpledbm.rss.api.tx.Transaction;
 import org.simpledbm.rss.api.tx.TransactionException;
@@ -40,17 +40,16 @@ import org.simpledbm.typesystem.api.Row;
 import org.simpledbm.typesystem.api.RowFactory;
 import org.simpledbm.typesystem.api.TypeDescriptor;
 import org.simpledbm.typesystem.api.TypeFactory;
-import org.simpledbm.typesystem.api.TypeSystemFactory;
+import org.simpledbm.common.impl.platform.PlatformImpl;
+import org.simpledbm.typesystem.impl.SimpleDictionaryCache;
+import org.simpledbm.typesystem.impl.TypeSystemFactoryImpl;
 
 public class BTreeDatabase {
 
 	Server server;
 
-	final TypeFactory fieldFactory = TypeSystemFactory.getDefaultTypeFactory();
-
-	final RowFactory keyFactory = TypeSystemFactory.getDefaultRowFactory(fieldFactory);
-
-	final TypeDescriptor[] rowtype1 = new TypeDescriptor[] { fieldFactory.getIntegerType() };
+	final PlatformImpl platform;
+	final RowFactory keyFactory;
 
 	IndexContainer btree;
 
@@ -79,23 +78,39 @@ public class BTreeDatabase {
 		properties.setProperty("log.buffer.size", "16384");
 		properties.setProperty("log.buffer.limit", "4");
 		properties.setProperty("log.flush.interval", "5");
-		properties.setProperty("storage.basePath", "demodata/BTreeDemo");
+		properties.setProperty("storage.basePath", "target/demodata/BTreeDemo");
 
 		if (create) {
-			deleteRecursively("demodata/BTreeDemo");
+			deleteRecursively("target/demodata/BTreeDemo");
 			Server.create(properties);
 		}
 
-		server = new Server(properties);
-		keyFactory.registerRowType(1, rowtype1);
+		platform = new PlatformImpl(properties);
+		boolean started = false;
+		try {
+			var types = new TypeSystemFactoryImpl(properties,
+					platform.getPlatformObjects("org.simpledbm.integrationtests"));
+			TypeFactory fieldFactory = types.getDefaultTypeFactory();
+			var dictionary = new SimpleDictionaryCache();
+			dictionary.registerRowType(1, new TypeDescriptor[] { fieldFactory.getIntegerType() });
+			keyFactory = types.getDefaultRowFactory(fieldFactory, dictionary);
+			server = new Server(platform, properties);
 
-		server.registerSingleton(KEY_FACTORY_TYPE, keyFactory);
-		server.registerSingleton(LOCATION_FACTORY_TYPE, new RowLocationFactory());
+			server.registerSingleton(KEY_FACTORY_TYPE, keyFactory);
+			server.registerSingleton(LOCATION_FACTORY_TYPE, new RowLocationFactory());
 
-		server.start();
-
-		if (create) {
-			createBTree();
+			server.start();
+			started = true;
+			if (create) {
+				createBTree();
+			}
+		} catch (Exception | Error failure) {
+			if (started) {
+				shutdown();
+			} else {
+				platform.shutdown();
+			}
+			throw failure;
 		}
 	}
 
@@ -108,6 +123,7 @@ public class BTreeDatabase {
 		try {
 			server.createIndex(trx, "testbtree.dat", 1, 8, KEY_FACTORY_TYPE,
 					LOCATION_FACTORY_TYPE, false);
+			success = true;
 		} finally {
 			if (success)
 				trx.commit();
@@ -238,11 +254,15 @@ public class BTreeDatabase {
 	 * Shuts down the database components.
 	 */
 	public void shutdown() {
-		server.shutdown();
+		try {
+			server.shutdown();
+		} finally {
+			platform.shutdown();
+		}
 	}
 
 	public void destroy() {
-		deleteRecursively("demodata/BTreeDemo");
+		deleteRecursively("target/demodata/BTreeDemo");
 	}
 
 	void deleteRecursively(String pathname) {

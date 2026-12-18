@@ -197,12 +197,13 @@ The first build needs access to Maven Central or a populated local cache.
 
 .. _Maven: https://maven.apache.org/
 
-Clone the project with Git and import ``build/pom.xml`` as a multi-module
-Maven project in your IDE. This parent POM manages dependency versions,
-compiler settings and plugins for all eight modules.
+Import the root ``pom.xml`` as a Maven project and use JDK 25 for the IDE
+and Maven importer. Reimport from the root if the IDE previously used
+``build/pom.xml``. The parent manages the eight library modules and four
+sample modules. Maven and the IDE resolve SimpleDBM dependencies from
+the same checkout without installing the libraries first.
 
-The four Maven projects under ``samples/`` also target Java 25 but build
-separately against SimpleDBM 1.0.23. The main build does not run them.
+The legacy forum sample under ``samples/forum`` is excluded.
 
 Maven commands
 --------------
@@ -210,13 +211,13 @@ Maven commands
 Run the test suite, build the JARs, or install them in the local repository
 with one of these commands::
 
-  mvn -f build/pom.xml test
-  mvn -f build/pom.xml package
-  mvn -f build/pom.xml install
+  mvn test
+  mvn package
+  mvn install
 
 To run the storage tests and build the required modules in the same reactor::
 
-  mvn -f build/pom.xml -pl :simpledbm-rss -am "-Dtest=TestStorageContainer" "-Dsurefire.failIfNoSpecifiedTests=false" test
+  mvn -pl :simpledbm-rss -am "-Dtest=TestStorageContainer" "-Dsurefire.failIfNoSpecifiedTests=false" test
 
 The last property allows prerequisite modules such as ``simpledbm-common``
 to have no matching test class. It also allows a misspelled filter, so check
@@ -229,7 +230,7 @@ Building releases
 Normal builds require no signing key. The ``release`` profile attaches
 source and Javadoc JARs at ``package`` and signs artifacts at ``verify``.
 Maintainers with GPG configured can prepare signed artifacts locally with
-``mvn -f build/pom.xml -Prelease verify``. Publishing is a separate step.
+``mvn -Prelease verify``. Publishing is a separate step.
 
 ============================
 Coding and Design Principles
