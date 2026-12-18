@@ -2,7 +2,7 @@
 
 [RSS review plan](REVIEW-PLAN.md) | [WAL findings and design options](wal.md)
 
-Updated 18 December 2026 after WAL-013. The [remaining work](#remaining-work) is the proposed review
+Updated 18 December 2026 after WAL-014. The [remaining work](#remaining-work) is the proposed review
 order. [R1–R7](#contract) remain the acceptance baseline for the Java
 implementation and a future native port.
 
@@ -29,7 +29,7 @@ the same reader and recovery guarantees.
 | File preparation, publication and reuse | [WAL-001](wal.md#wal-001-prepare-the-successor-before-publication) and [WAL-002](wal.md#wal-002-resume-archiving-after-restart) cover interrupted switches and rebuilding archive work. The storage model assumes persistent file names. |
 | Forces before acknowledgement or page writes | [WAL-003](wal.md#wal-003-force-data-and-control-files), [WAL-005](wal.md#wal-005-honour-explicit-flush-requests) and [WAL-008](wal.md#wal-008-force-the-log-before-format-writes) cover local copies, eviction, cleaning and immediate FSM format writes. Keep allocation errors visible to the caller. |
 | Checkpoint publication and the recovery retention limit | [WAL-006](wal.md#wal-006-publish-only-complete-checkpoints) protects the previous checkpoint until publication succeeds. [WAL-013](wal.md#wal-013-reader-lifetime-and-cleanup) protects active readers. |
-| Background progress and efficient targeted flushes | [WAL-009](wal.md#wal-009-flush-interval-and-buffer-threshold) and [WAL-010](wal.md#wal-010-repeated-buffer-scans) restore the defaults and avoid rescanning forced records. The threshold can be exceeded. |
+| Background progress and efficient targeted flushes | [WAL-009](wal.md#wal-009-flush-interval-and-buffer-threshold) and [WAL-010](wal.md#wal-010-repeated-buffer-scans) restore the defaults and avoid rescanning forced records. [WAL-014](wal.md#wal-014-bounded-append-buffers) bounds live buffers including writes in flight. |
 
 ### Next correctness pass
 
@@ -38,23 +38,21 @@ the same reader and recovery guarantees.
 and [WAL-013](wal.md#wal-013-reader-lifetime-and-cleanup) covers reader
 retention. Keep public signatures and version 1 files compatible.
 
-1. **Bounded append memory (R1–R3).** Measure peak occupied buffers
-   with a stalled writer and several producers. Include a record that
-   needs an end marker and a new buffer, an exact fit and an oversized
-   record. Define a byte or buffer budget including in-flight writes.
-   Prove progress with capacity available and bounded waiting or an
-   error at exhaustion. No producer may hold the append lock while
-   waiting. Wake blocked producers on failure and shutdown.
-2. **Transaction recovery (R4–R6).** With the transaction manager,
-   crash after durable prepare and before end. Define the outcome of
-   that local transaction and its pending actions. Keep both forces
-   until this is settled. Any relaxed commit mode needs a separate
-   policy and recovery tests. Interleave a long transaction and a dirty
-   page across a checkpoint and cleanup. Restart again during undo
-   after a compensation record is forced. Verify page contents,
-   predecessor links and exactly-once effects of deferred actions.
-   Reuse the [transaction cases](tx.md#follow-ups-and-portability) and
-   the [integration matrix](#acceptance-tests) below.
+[WAL-014](wal.md#wal-014-bounded-append-buffers) bounds append memory.
+Storage stalls and fairness remain open. Define a deadline or cancellation
+policy if a caller must have a bounded wait even when storage stops making
+progress.
+
+**Transaction recovery (R4–R6).** With the transaction manager,
+crash after durable prepare and before end. Define the outcome of
+that local transaction and its pending actions. Keep both forces
+until this is settled. Any relaxed commit mode needs a separate
+policy and recovery tests. Interleave a long transaction and a dirty
+page across a checkpoint and cleanup. Restart again during undo
+after a compensation record is forced. Verify page contents,
+predecessor links and exactly-once effects of deferred actions.
+Reuse the [transaction cases](tx.md#follow-ups-and-portability) and
+the [integration matrix](#acceptance-tests) below.
 
 ### Recovery limits and storage decisions
 
@@ -147,7 +145,9 @@ the previous-transaction and undo-next LSNs in the opaque payload.
   and waiting for capacity must leave the append critical section free.
   While space remains, a stalled force must allow other appends. Bound
   memory use and apply backpressure when full. Never wait for a record
-  that cannot fit even in an empty pool.
+  that cannot fit even in an empty pool. With threshold T the Java WAL
+  permits at most `max(1, T) + 2` live log buffers, including the current
+  buffer, the file marker, its successor and any buffers under I/O.
 
 ### R3. Flush and progress
 
@@ -307,7 +307,7 @@ provides the required guarantees.
 | Test family | Required observation | Coverage to reuse or extend |
 | --- | --- | --- |
 | Framing and reads, R1–R2 | Mutate input after return. Check empty log, invalid ranges, exact fit, one byte over, marker in a separate buffer, reopen with smaller buffers, and both scan directions across several switches. | `TestWalContract`, `TestLsn`, `TestLogManager`, WAL-007 |
-| Concurrent force, R2–R3 | Pause before force, append another batch, fill the pool and fail or complete I/O. Only satisfied waiters succeed. Reopen after each successful barrier. | WAL-003, WAL-009, WAL-011 |
+| Concurrent force, R2–R3 | Pause before force, append another batch, fill the pool and fail or complete I/O. Only satisfied waiters succeed. Reopen after each successful barrier. | WAL-003, WAL-009, WAL-011, WAL-014 |
 | Page ordering, R3–R4 | Stall or fail a force before eviction, cleaning and direct formatting. Test allocation errors and restart with a missing extent. No dependent page can reach durable storage first, including with explicit flush suppression configured. | [BM-001](bm.md), [PM](pm.md), [FSM](fsm.md), WAL-005, WAL-008 |
 | Transaction history, R4–R5 | Interleave transactions, rollback before force, switch between prepare and end, and restart during undo. Verify predecessor chains and deferred actions. Resolve prepare-only outcome in the transaction review. | [TX-002 and TX-003](tx.md), [container drop and ID reuse](fsm.md#container-recovery) |
 | Checkpoint, R5–R6 | Keep a long transaction and an older dirty page. Switch between B and E. Run cleanup before and after publication, including E already forced. Test pinned clean and dirty pages and redo with no dirty pages. | [BM-004 and BM-007](bm.md), [TX-001](tx.md), WAL-006 |

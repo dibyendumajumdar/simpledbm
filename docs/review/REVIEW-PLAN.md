@@ -29,7 +29,7 @@ then link it in the table and update its status as work progresses.
 | 10 | `loc` | Shared location API and factory contracts | [loc.md](loc.md) | First pass complete, index follow-up recorded |
 | 11 | `im` | Index API and B-tree implementation. Search, splits, merges, scans and recovery | [im.md](im.md) | Four passes complete, follow-ups recorded |
 | 12 | `tuple` | Tuple storage, updates, deletion, scans and recovery | [tuple.md](tuple.md) | Three passes complete, follow-ups recorded |
-| 13 | `wal` | Verify the current WAL against the contract and benchmark any proposed replacement | [Remaining work](WAL-REQUIREMENTS.md#remaining-work) and [review](wal.md) | [WAL-011 through WAL-013](wal.md#follow-up-probes) fixed. Next is [bounded append memory](WAL-REQUIREMENTS.md#next-correctness-pass). |
+| 13 | `wal` | Verify the current WAL against the contract and benchmark any proposed replacement | [Remaining work](WAL-REQUIREMENTS.md#remaining-work) and [review](wal.md) | [WAL-014](wal.md#wal-014-bounded-append-buffers) fixed. Next is [transaction recovery](WAL-REQUIREMENTS.md#next-correctness-pass). |
 
 [Server shutdown](main.md) was checked as part of WAL-012.
 

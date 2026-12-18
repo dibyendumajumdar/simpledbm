@@ -468,12 +468,9 @@ public final class LogManagerImpl implements LogManager {
      */
     private final ReentrantLock bufferLock;
 
-    /**
-     * When the system exceeds the number of allowed Log Buffers, the inserter
-     * must wait for some Log Buffers to be freed. This cndition is used by the
-     * inserter to wait; the flush daemon signals this condition when buffers
-     * are available.
-     */
+    // Guarded by bufferLock. One inserter requests a pressure flush.
+    // Others wait for space or for that inserter to relinquish the role.
+    private boolean pressureFlush;
     private final Condition buffersAvailable;
 
     /**
@@ -601,6 +598,8 @@ public final class LogManagerImpl implements LogManager {
             "Invalid log flush target {0}");
     static Message m_EW0041 = new Message('R', 'W', MessageType.ERROR, 41,
             "Log flush stopped at {0} before reaching {1}");
+    static Message m_EW0042 = new Message('R', 'W', MessageType.ERROR, 42,
+            "Interrupted waiting for log buffer capacity");
 
     /* (non-Javadoc)
      * @see org.simpledbm.rss.api.wal.LogManager#insert(byte[], int)
@@ -618,17 +617,8 @@ public final class LogManagerImpl implements LogManager {
         }
         int reclen = calculateLogRecordSize(length);
         bufferLock.lock();
-        // A pressure trigger, not a hard cap. Never hold the append lock
-        // while waiting for a flush or for the archiver to free a file.
-        if (logBuffers.size() > bufferFlushThreshold) {
-            bufferLock.unlock();
-            flush();
-            bufferLock.lock();
-        }
-
         try {
-            // Pressure flushing may have released bufferLock across shutdown.
-            assertIsOpen();
+            awaitAppendCapacity();
             anchorLock.lock();
             try {
                 Lsn nextLsn = advanceToNextRecord(anchor.currentLsn, reclen);
@@ -652,6 +642,45 @@ public final class LogManagerImpl implements LogManager {
             }
         } finally {
             bufferLock.unlock();
+        }
+    }
+
+    /**
+     * Called with bufferLock held. Admit at most one append before checking
+     * again. A file marker and its successor can each need one new buffer,
+     * so the live count cannot exceed max(1, threshold) + 2. The writer
+     * keeps buffers on the list until their I/O completes.
+     */
+    private void awaitAppendCapacity() {
+        assertIsOpen();
+        while (logBuffers.size() > bufferFlushThreshold) {
+            if (pressureFlush) {
+                try {
+                    buffersAvailable.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new LogException(new MessageInstance(m_EW0042), e);
+                }
+            } else {
+                pressureFlush = true;
+                bufferLock.unlock();
+                try {
+                    flush();
+                } finally {
+                    bufferLock.lock();
+                    pressureFlush = false;
+                    buffersAvailable.signalAll();
+                }
+                // Zero means flush before every insert. The current buffer
+                // is never removed, and no other insert can bypass this flush.
+                if (bufferFlushThreshold == 0) {
+                    assertIsOpen();
+                    return;
+                }
+            }
+            // A wakeup or a successful force is not a reservation. Another
+            // producer may already have consumed the released capacity.
+            assertIsOpen();
         }
     }
 
@@ -792,6 +821,7 @@ public final class LogManagerImpl implements LogManager {
             // Include any insert that passed its admission check before stop.
             bufferLock.lock();
             try {
+                buffersAvailable.signalAll();
                 tail = anchor.maxLsn;
             } finally {
                 bufferLock.unlock();
@@ -1474,8 +1504,17 @@ public final class LogManagerImpl implements LogManager {
     }
 
     /**
-     * @return Returns the bufferSize.
+     * Includes buffers still owned by the writer.
      */
+    final int getLogBufferCount() {
+        bufferLock.lock();
+        try {
+            return logBuffers.size();
+        } finally {
+            bufferLock.unlock();
+        }
+    }
+
     public final int getLogBufferSize() {
         return logBufferSize;
     }
@@ -1786,6 +1825,7 @@ public final class LogManagerImpl implements LogManager {
             for (LogWriteRequest ioreq : iorequests) {
                 doLogWrite(ioreq);
             }
+            iorequests.clear();
             if (deleteBuffer) {
                 bufferLock.lock();
                 try {
@@ -1796,8 +1836,6 @@ public final class LogManagerImpl implements LogManager {
                     bufferLock.unlock();
                 }
             }
-
-            iorequests.clear();
         }
 
         if (anchor.durableLsn.compareTo(req.upto) < 0) {
@@ -2281,6 +2319,12 @@ public final class LogManagerImpl implements LogManager {
             slotAvailable.signalAll();
         } finally {
             anchorLock.unlock();
+        }
+        bufferLock.lock();
+        try {
+            buffersAvailable.signalAll();
+        } finally {
+            bufferLock.unlock();
         }
         logger.error(klass, methodName,
                 new MessageInstance(key).toString(), e);

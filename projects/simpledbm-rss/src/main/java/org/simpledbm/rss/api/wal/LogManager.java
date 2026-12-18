@@ -85,14 +85,16 @@ public interface LogManager {
 
     /**
      * Inserts a new Log Record and returns the Lsn assigned to the new record.
-     * The new Log Record may or may not be flushed to disk - if the caller
-     * wants to ensure this, the {@link #flush(Lsn)} method should be called.
+     * When buffer capacity is exhausted, the caller may flush earlier
+     * records or wait for space. Use {@link #flush(Lsn)} to ensure the
+     * new record is durable.
      * 
      * @param data Data for the log record, will be copied.
      * @param length Positive number of bytes to copy from the start of
      *               data. Zero is reserved for internal file end markers.
      * @throws LogException if the payload is empty, outside the supplied
-     *                      array or too large for one record
+     *                      array or too large for one record, or if a
+     *                      buffer capacity wait is interrupted
      * @return Lsn assigned to the new log record
      */
     Lsn insert(byte[] data, int length);

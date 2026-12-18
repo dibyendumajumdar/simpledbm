@@ -140,6 +140,200 @@ public class TestWalCrash extends BaseTestCase {
         checkBufferThreshold(0);
     }
 
+    private LogManagerImpl smallBuffers(CrashStorage storage, int threshold) {
+        properties.setProperty("log.buffer.size", "64");
+        properties.setProperty("log.buffer.limit", Integer.toString(threshold));
+        properties.setProperty("log.flush.interval", "3600");
+        return (LogManagerImpl) open(storage);
+    }
+
+    public void testConcurrentPressureRechecksCapacity() throws Exception {
+        checkConcurrentPressure(1);
+    }
+
+    public void testConcurrentZeroThreshold() throws Exception {
+        checkConcurrentPressure(0);
+    }
+
+    private void checkConcurrentPressure(int threshold) throws Exception {
+        CrashStorage storage = formattedLog(Mode.BUFFERED);
+        LogManagerImpl log = smallBuffers(storage, threshold);
+        var forcing = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        byte[] data = new byte[36]; // One exact-fit record per buffer.
+        try {
+            log.insert(data, data.length);
+            if (threshold > 0) {
+                log.insert(data, data.length);
+            }
+            storage.before = event -> {
+                if (event.operation() == Operation.FORCE) {
+                    forcing.countDown();
+                    awaitRelease(release);
+                }
+            };
+            var writer = new FutureTask<Void>(log::flush, null);
+            Thread.ofPlatform().start(writer);
+            assertTrue(forcing.await(5, TimeUnit.SECONDS));
+            var workers = new ArrayList<FutureTask<Lsn>>();
+            for (int i = 0; i < 16; i++) {
+                var worker = new FutureTask<>(() -> log.insert(data, data.length));
+                workers.add(worker);
+                awaitParked(Thread.ofPlatform().start(worker));
+            }
+            assertEquals(threshold + 1, log.getLogBufferCount());
+            release.countDown();
+            writer.get(5, TimeUnit.SECONDS);
+            var positions = new java.util.TreeSet<Lsn>();
+            for (var worker : workers) {
+                assertTrue(positions.add(worker.get(5, TimeUnit.SECONDS)));
+                assertTrue("Overcommitted exact-fit buffers", log.getLogBufferCount() <= 2);
+            }
+            assertEquals(positions.last(), log.getMaxLsn());
+            if (threshold == 0) {
+                assertEquals(positions.lower(positions.last()), log.getDurableLsn());
+            }
+            log.flush();
+            assertEquals(1, log.getLogBufferCount());
+            var recovered = open(storage.crashImage(Mode.BUFFERED));
+            try {
+                for (Lsn lsn : positions) {
+                    assertArrayEquals(data, recovered.read(lsn).getData());
+                }
+            } finally {
+                recovered.shutdown();
+            }
+        } finally {
+            release.countDown();
+            log.shutdown();
+        }
+    }
+
+    public void testReleasedBufferAllowsAppendDuringPressureFlush() throws Exception {
+        CrashStorage storage = formattedLog(Mode.BUFFERED);
+        LogManagerImpl log = smallBuffers(storage, 1);
+        var paused = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        byte[] data = new byte[36];
+        try {
+            Lsn first = log.insert(data, data.length);
+            Lsn second = log.insert(data, data.length);
+            storage.before = event -> {
+                if (event.operation() == Operation.FORCE && first.equals(log.getDurableLsn())) {
+                    // The first buffer has retired. The second is still in flight.
+                    paused.countDown();
+                    awaitRelease(release);
+                }
+            };
+            var leader = new FutureTask<>(() -> log.insert(data, data.length));
+            Thread.ofPlatform().start(leader);
+            assertTrue(paused.await(5, TimeUnit.SECONDS));
+            assertEquals(1, log.getLogBufferCount());
+            var other = new FutureTask<>(() -> log.insert(data, data.length));
+            Thread.ofPlatform().start(other);
+            Lsn third = other.get(5, TimeUnit.SECONDS);
+            assertEquals(new Lsn(1, second.getOffset() + 64), third);
+            assertEquals(2, log.getLogBufferCount());
+            release.countDown();
+            assertEquals(new Lsn(1, third.getOffset() + 64), leader.get(5, TimeUnit.SECONDS));
+            assertEquals(third, log.getDurableLsn());
+            assertEquals(2, log.getLogBufferCount());
+        } finally {
+            release.countDown();
+            log.shutdown();
+        }
+    }
+
+    public void testPressureWaiterRetriesFailedForce() throws Exception {
+        checkPressureWaiters(false);
+    }
+
+    public void testShutdownWakesPressureWaiter() throws Exception {
+        checkPressureWaiters(true);
+    }
+
+    private void checkPressureWaiters(boolean stop) throws Exception {
+        CrashStorage storage = formattedLog(Mode.BUFFERED);
+        LogManagerImpl log = smallBuffers(storage, 1);
+        var forcing = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var failure = new IllegalStateException("Pressure force failed");
+        byte[] data = new byte[36];
+        try {
+            log.insert(data, data.length);
+            Lsn tail = log.insert(data, data.length);
+            storage.before = event -> {
+                if (event.operation() == Operation.FORCE && forcing.getCount() != 0) {
+                    forcing.countDown();
+                    awaitRelease(release);
+                    if (!stop) {
+                        throw failure;
+                    }
+                }
+            };
+            var leader = new FutureTask<>(() -> log.insert(data, data.length));
+            Thread.ofPlatform().start(leader);
+            assertTrue(forcing.await(5, TimeUnit.SECONDS));
+            var interrupted = new FutureTask<>(() -> {
+                LogException error = assertThrows(LogException.class,
+                        () -> log.insert(data, data.length));
+                assertTrue(error.getCause() instanceof InterruptedException);
+                return Thread.currentThread().isInterrupted();
+            });
+            Thread thread = Thread.ofPlatform().start(interrupted);
+            awaitParked(thread);
+            thread.interrupt();
+            assertTrue(interrupted.get(5, TimeUnit.SECONDS));
+            var waiter = new FutureTask<>(() -> log.insert(data, data.length));
+            awaitParked(Thread.ofPlatform().start(waiter));
+            assertEquals(tail, log.getMaxLsn());
+            if (stop) {
+                var shutdown = new FutureTask<Void>(log::shutdown, null);
+                Thread.ofPlatform().start(shutdown);
+                // The waiting producer must fail even with the force still paused.
+                assertTrue(assertThrows(ExecutionException.class,
+                        () -> waiter.get(5, TimeUnit.SECONDS)).getCause() instanceof LogException);
+                release.countDown();
+                assertTrue(assertThrows(ExecutionException.class,
+                        () -> leader.get(5, TimeUnit.SECONDS)).getCause() instanceof LogException);
+                shutdown.get(5, TimeUnit.SECONDS);
+                assertEquals(tail, log.getMaxLsn());
+            } else {
+                release.countDown();
+                assertSame(failure, assertThrows(ExecutionException.class,
+                        () -> leader.get(5, TimeUnit.SECONDS)).getCause());
+                assertEquals(new Lsn(1, tail.getOffset() + 64), waiter.get(5, TimeUnit.SECONDS));
+            }
+            assertEquals(tail, log.getDurableLsn());
+        } finally {
+            release.countDown();
+            log.shutdown();
+        }
+    }
+
+    public void testPressureAllowsSeparateMarkerAndRecordBuffers() {
+        CrashStorage storage = formattedLog(Mode.BUFFERED);
+        properties.setProperty("log.buffer.size", "1328");
+        properties.setProperty("log.buffer.limit", "1");
+        LogManagerImpl log = (LogManagerImpl) open(storage);
+        try {
+            Lsn first = append(log, 1);
+            Lsn second = append(log, 2);
+            assertEquals(3, log.getLogBufferCount());
+            assertTrue(log.getDurableLsn().isNull());
+            assertThrows(LogException.class, () -> log.insert(new byte[1301], 1301));
+            assertTrue(log.getDurableLsn().isNull());
+            assertEquals(second, log.getMaxLsn());
+            Lsn third = append(log, 3);
+            assertEquals(second, log.getDurableLsn());
+            assertEquals(3, log.getLogBufferCount());
+            log.flush();
+            checkScan(log.getForwardScanningReader(null), first, second, third);
+        } finally {
+            log.shutdown();
+        }
+    }
+
     public void testInvalidFlushSettingsRejectedBeforeCreation() {
         var storage = new CrashStorage(Mode.BUFFERED);
         var factory = new LogFactoryImpl(platform, storage, properties);

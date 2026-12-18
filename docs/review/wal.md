@@ -96,6 +96,7 @@ implemented fixes from scenarios still to investigate.
 | WAL-011 | Fixed | [Flush completion](#wal-011-flush-completion). Bound the batch at entry and verify durable coverage. |
 | WAL-012 | Fixed | [Shutdown and failure reporting](#wal-012-shutdown-and-failure-reporting). Drain admitted work and report failures after cleanup. |
 | WAL-013 | Fixed | [Reader lifetime and cleanup](#wal-013-reader-lifetime-and-cleanup). Protect the unread range and direct archive reads. |
+| WAL-014 | Fixed | [Bounded append buffers](#wal-014-bounded-append-buffers). Recheck capacity after a pressure flush or wakeup. |
 
 ## Follow-up probes
 
@@ -216,6 +217,45 @@ For a native port, own registrations within the manager, publish cursor
 progress atomically and unlink registrations before freeing them. Keep the
 manager alive until callers finish. A returned record owns its data and
 does not extend the lifetime of an archive handle.
+
+## WAL-014 Bounded append buffers
+
+At `f65c3189`, pause the first force with two full 64-byte buffers and
+`log.buffer.limit=1`. Queue 16 inserters, each with a 36-byte payload and
+28 bytes of framing. All requested a flush of the same prefix. After the
+force resumed, each appended without rechecking capacity. The manager
+held 16 buffers. The same race broke the flush-before-insert policy at zero.
+
+For a configured or derived threshold T, the manager now owns at most
+`max(1, T) + 2` log buffers, including all writes in flight. With positive
+T the append lock admits one insert at a time from at most T buffers.
+A switch may consume one new buffer for its marker and another for the
+record. Both fit individually. The check precedes both allocations, so
+the inserter never waits halfway through a switch. Zero still forces the
+previous prefix before every insert and leaves one current buffer.
+This bound covers the buffer arrays. Caller data, per-record indexes and
+other temporary allocations are outside the byte calculation.
+
+One producer releases the append lock and requests a flush. Others
+wait on the buffer condition while over the threshold. When a buffer
+retires after I/O, newly available capacity can be used before the whole
+batch finishes. Every producer rechecks admission after regaining the
+lock. A transient force failure reaches the producer that requested it
+and allows another to retry. An interrupted condition wait restores the
+interrupt flag and fails before publication. Shutdown and worker failure
+wake waiters. A stalled storage operation can still block progress, and
+no per-caller deadline or FIFO ordering is guaranteed.
+
+Six TestWalCrash cases cover 16 queued producers at thresholds zero and
+one, recovery of exact-fit records, reuse of capacity during a paused
+force, interruption, retry and shutdown. A 1,328-byte buffer test reaches
+the three-buffer bound with a separate marker and successor, and rejects
+an oversized record before forcing or changing the log.
+
+For a native port, keep in-flight buffers charged until the writer drops
+its last reference. Test the capacity predicate under the append mutex
+after every wakeup. Keep the condition and mutex alive until all waiters
+have returned.
 
 ## First-pass tests
 
@@ -353,7 +393,7 @@ The existing pressure check runs before insertion. With one record
 per buffer, a threshold of 20 allows 21 buffers and the next insert
 requests a flush. Zero requests a flush before every insert. The
 factory rejects negative thresholds and non-positive delays before
-creating files. A strict memory bound remains part of [R2](WAL-REQUIREMENTS.md#r2-append-and-publication).
+creating files. [WAL-014](#wal-014-bounded-append-buffers) bounds the excess.
 For a native port, resolve the policy before publishing the manager,
 keep time units explicit and release the append lock before waiting
 for a pressure flush.

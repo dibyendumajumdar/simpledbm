@@ -895,6 +895,18 @@ length. Zero is reserved for internal end-of-file markers. A new record
 must fit in one log buffer and one file. Changing the buffer size on
 restart does not limit the size of records that can be read from disk.
 
+With a foreground flush threshold of T (``log.buffer.limit``), the Log
+Manager holds at most ``max(1, T) + 2`` log buffers, including those being
+written. A file switch can require separate buffers for the end marker
+and the new record. For example, a threshold of 20 with 2 KiB buffers
+allows up to 44 KiB of buffer arrays, plus record indexes and other
+overhead. Zero requests a flush before every insert.
+
+Above the threshold one inserter requests a flush. Others can wait for
+capacity without holding the append lock. An interrupted capacity wait
+raises ``LogException`` and preserves the thread's interrupt status.
+There is no fixed time limit on storage I/O.
+
 Each new log record is assigned a unique sequence number known as
 the Log Sequence Number (LSN). This can be used later on to retrieve
 the log record.

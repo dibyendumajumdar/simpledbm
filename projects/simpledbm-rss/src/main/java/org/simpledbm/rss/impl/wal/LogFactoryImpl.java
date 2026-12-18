@@ -85,7 +85,9 @@ import org.simpledbm.rss.api.wal.LogManager;
  * <tr>
  * <td>log.buffer.limit</td>
  * <td>Foreground flush threshold. Defaults to ten buffers per file in
- * one log group. The buffer count may exceed this threshold.</td>
+ * one log group. Zero requests a flush before every insert. At most
+ * {@code max(1, threshold) + 2} buffers are live, including the buffers
+ * needed for an end marker and the following record.</td>
  * </tr>
  * <tr>
  * <td>log.flush.interval</td>
