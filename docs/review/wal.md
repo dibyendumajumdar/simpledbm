@@ -95,14 +95,14 @@ implemented fixes from scenarios still to investigate.
 | WAL-010 | Fixed | [Repeated buffer scans](#wal-010-repeated-buffer-scans). Resume at the physical cursor in each buffer's ordered map. |
 | WAL-011 | Fixed | [Flush completion](#wal-011-flush-completion). Bound the batch at entry and verify durable coverage. |
 | WAL-012 | Fixed | [Shutdown and failure reporting](#wal-012-shutdown-and-failure-reporting). Drain admitted work and report failures after cleanup. |
-| WAL-013 | Open | [Cleanup deleted an active scan's next record](#follow-up-probes). |
+| WAL-013 | Fixed | [Reader lifetime and cleanup](#wal-013-reader-lifetime-and-cleanup). Protect the unread range and direct archive reads. |
 
 ## Follow-up probes
 
 An isolated JDK 25 probe against `23ea67b2` used the real WAL with
 [CrashStorage](#storage-fault-tests) in buffered mode, default two-file
-groups and a 3,600-second background delay. WAL-013 still needs
-a permanent regression test. See the [next correctness pass](WAL-REQUIREMENTS.md#next-correctness-pass)
+groups and a 3,600-second background delay. All three probes now have
+permanent regression tests. See the [next correctness pass](WAL-REQUIREMENTS.md#next-correctness-pass)
 for expected outcomes and related cases.
 
 | ID | Reproduction | Observed result |
@@ -146,8 +146,8 @@ drain and could close files while workers still used them.
 1. Set the stop flag and cancel future writer and cleaner runs. Reads,
    checkpoint registration and cleanup take a shared lifecycle lock and
    check admission inside it. Shutdown takes it exclusively to wait for
-   those operations. Each scan read uses the same protection. Retaining
-   history between reads remains WAL-013.
+   those operations. Each scan read uses the same protection. WAL-013 protects
+   history between reads.
 2. Sample the tail under the buffer lock. Inserts recheck admission under
    that lock, including after pressure flushing. An admitted insert must
    finish publishing before the snapshot. Later attempts fail.
@@ -174,6 +174,48 @@ Existing switch and archive fault tests also require shutdown to report a
 terminal error. For a native port, keep the manager alive until all callers
 have returned, including rejected waiters. Join workers before destroying
 locks or freeing buffers and file handles.
+
+## WAL-013 Reader lifetime and cleanup
+
+The [original probe](#follow-up-probes) lost the second record in file 1
+when the checkpoint moved to file 2. The cleaner knew the recovery limit
+but had no way to discover a scan between calls to getNext().
+
+The manager registers each scan under the lifecycle write lock. Each
+deletion takes that lock separately and checks the published recovery
+limit and every scan. A direct read holds the shared lock through archive
+handle close. Thus a delete cannot race an open handle, and a scan can
+register between deletions. A slow delete can delay reads, scan registration
+and checkpoint registration for the duration of that deletion.
+
+- Forward scans retain the file of the next physical record and all later
+  files. This includes a marker until the scan crosses it. The next LSN is
+  volatile and only advances, so observing an older value is conservative.
+  At the current tail, null allows polling for subsequent appends.
+- Backward scans retain all remaining history. They may need file 1 even
+  when starting in the newest file. Reaching the original beginning
+  releases the scan automatically.
+- Explicit close and read failure release either scan. Close is idempotent.
+  Shutdown clears registrations. An archive already lost before registration
+  cannot be recovered. Opening a missing archive raises LogException with
+  the storage failure as its cause.
+
+The cleaner visits completed archives in ascending order, remembering
+the last successful deletion only in memory. It retries a failed deletion
+on the next pass. Restart can revisit absent files. No reader state or
+cleanup cursor changes the control file format. No archive quota exists.
+A slow or abandoned reader can fill storage. Surface storage failures
+and preserve retained history. A future quota needs an explicit policy.
+
+TestWalCrash reproduces the two-record failure across slot reuse, follows
+the marker into the next file, checks backward and overlapping readers,
+tests expired history and failed scan release, and pauses an individual
+read at handle close while cleanup waits.
+
+For a native port, own registrations within the manager, publish cursor
+progress atomically and unlink registrations before freeing them. Keep the
+manager alive until callers finish. A returned record owns its data and
+does not extend the lifetime of an archive handle.
 
 ## First-pass tests
 
@@ -443,7 +485,7 @@ The anchor lock is released during I/O. No disk fields were added.
 before and after retry, a short flush with the legacy setting enabled,
 a recovery file older than B, and failure of the second control force
 after E was already durable. These cases cover checkpoint retention.
-Pinning history for independent readers remains a separate requirement.
+[WAL-013](#wal-013-reader-lifetime-and-cleanup) also protects independent readers.
 
 All 31 crash tests passed 20 consecutive runs with assertions enabled
 and two active processors on JDK 25. Maven passed 9 common and 281 RSS

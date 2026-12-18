@@ -361,10 +361,15 @@ public final class LogManagerImpl implements LogManager {
      */
     private volatile boolean stopped;
 
-    // Outermost lock for reads, checkpoint registration and cleanup. Inserts
+    // Outermost lock for reads, scan registration and cleanup. Inserts
     // and writers already have exclusive admission points in bufferLock
     // and flushLock respectively. The archiver has its own executor to join.
     private final ReentrantReadWriteLock lifecycle = new ReentrantReadWriteLock();
+
+    // The lifecycle write lock serializes registration and deletion with
+    // each other and excludes direct reads through file close.
+    private final List<Scan> scans = new LinkedList<>();
+    private int cleanedThrough;
 
     // Only a flush covering the complete checkpoint may publish this pair.
     private record PendingCheckpoint(Lsn begin, Lsn oldest, Lsn through) {}
@@ -705,18 +710,31 @@ public final class LogManagerImpl implements LogManager {
      * @see org.simpledbm.rss.api.wal.LogManager#getForwardScanningReader(org.simpledbm.rss.api.wal.Lsn)
      */
     public final LogReader getForwardScanningReader(Lsn startLsn) {
-        assertIsOpen();
-        return new LogForwardReaderImpl(this,
-                startLsn == null ? LogManagerImpl.FIRST_LSN : startLsn);
+        return openScan(startLsn, true);
     }
 
     /* (non-Javadoc)
      * @see org.simpledbm.rss.api.wal.LogManager#getBackwardScanningReader(org.simpledbm.rss.api.wal.Lsn)
      */
     public final LogReader getBackwardScanningReader(Lsn startLsn) {
-        assertIsOpen();
-        return new LogBackwardReaderImpl(this, startLsn == null ? getMaxLsn()
-                : startLsn);
+        return openScan(startLsn, false);
+    }
+
+    private LogReader openScan(Lsn start, boolean forward) {
+        lifecycle.writeLock().lock();
+        try {
+            assertIsOpen();
+            if (start == null) {
+                start = forward ? FIRST_LSN : getMaxLsn();
+            }
+            Scan scan = new Scan(start, forward);
+            if (!start.isNull()) {
+                scans.add(scan);
+            }
+            return scan;
+        } finally {
+            lifecycle.writeLock().unlock();
+        }
     }
 
     /* (non-Javadoc)
@@ -770,6 +788,7 @@ public final class LogManagerImpl implements LogManager {
         Lsn tail;
         lifecycle.writeLock().lock();
         try {
+            scans.clear();
             // Include any insert that passed its admission check before stop.
             bufferLock.lock();
             try {
@@ -2144,7 +2163,12 @@ public final class LogManagerImpl implements LogManager {
                      * TODO: We need to cache files and avoid opening and
                      * closing them repeatedly.
                      */
-                    container = storageFactory.open(name);
+                    try {
+                        container = storageFactory.open(name);
+                    } catch (RuntimeException e) {
+                        // Expired history is a read failure, never normal EOF.
+                        throw new LogException(new MessageInstance(m_EW0025, lsn), e);
+                    }
                 }
                 byte[] bytes = readLogRecordData(container, lsn, false);
                 ByteBuffer bb = ByteBuffer.wrap(bytes);
@@ -2270,98 +2294,56 @@ public final class LogManagerImpl implements LogManager {
         return stopped;
     }
 
-    /**
-     * Default (forward scanning) implementation of a <code>LogReader</code>.
-     * 
-     * @author Dibyendu Majumdar
-     * @since Jul 6, 2005
-     */
-    static final class LogForwardReaderImpl implements LogReader {
+    private final class Scan implements LogReader {
+        private final boolean forward;
+        // Cleanup may observe the old position while getNext advances.
+        // Forward positions only increase. Backward scans retain all history.
+        private volatile Lsn nextLsn;
 
-        /**
-         * The Log for which this reader is being used.
-         */
-        final LogManagerImpl log;
-
-        /**
-         * Always points to the Lsn of the next record to be read.
-         */
-        Lsn nextLsn;
-
-        public LogForwardReaderImpl(LogManagerImpl log, Lsn startLsn) {
-            this.log = log;
-            this.nextLsn = startLsn;
+        Scan(Lsn start, boolean forward) {
+            this.forward = forward;
+            nextLsn = start;
         }
 
-        public LogRecord getNext() {
-            LogRecordImpl rec;
-            for (;;) {
-                Lsn maxLsn = log.getMaxLsn();
-                if (nextLsn.isNull() || maxLsn.isNull()
-                        || nextLsn.compareTo(LogManagerImpl.FIRST_LSN) < 0
-                        || nextLsn.compareTo(maxLsn) > 0) {
-                    return null;
+        int firstRequiredFile() {
+            return forward ? nextLsn.getIndex() : FIRST_LSN.getIndex();
+        }
+
+        public synchronized LogRecord getNext() {
+            try {
+                while (!nextLsn.isNull() && nextLsn.compareTo(FIRST_LSN) >= 0
+                        && nextLsn.compareTo(getMaxLsn()) <= 0) {
+                    LogRecordImpl record = read(nextLsn);
+                    if (forward) {
+                        nextLsn = record.getDataLength() == 0
+                                ? advanceToNextFile(nextLsn)
+                                : advanceToNextRecord(nextLsn, record.getLength());
+                    } else {
+                        nextLsn = record.prevLsn;
+                        if (nextLsn.isNull()) {
+                            close();
+                        }
+                    }
+                    if (record.getDataLength() > 0) {
+                        return record;
+                    }
                 }
-                rec = log.read(nextLsn);
-                if (rec.getDataLength() > 0) {
-                    nextLsn = log.advanceToNextRecord(nextLsn, rec.getLength());
-                    break;
-                } else {
-                    /*
-                     * EOF record, advance to next log file.
-                     */
-                    nextLsn = log.advanceToNextFile(nextLsn);
-                }
+                // A forward reader can poll again after a later append.
+                return null;
+            } catch (RuntimeException e) {
+                close();
+                throw e;
             }
-            return rec;
         }
 
-        public void close() {
-        }
-    }
-
-    /**
-     * Backward scanning implementation of a <code>LogReader</code>.
-     * 
-     * @author Dibyendu Majumdar
-     * @since Aug 7, 2005
-     */
-    static final class LogBackwardReaderImpl implements LogReader {
-
-        /**
-         * The Log for which this reader is being used.
-         */
-        final LogManagerImpl log;
-
-        /**
-         * Always points to the Lsn of the next record to be read.
-         */
-        Lsn nextLsn;
-
-        public LogBackwardReaderImpl(LogManagerImpl log, Lsn startLsn) {
-            this.log = log;
-            this.nextLsn = startLsn;
-        }
-
-        public LogRecord getNext() {
-            LogRecordImpl rec;
-            for (;;) {
-                Lsn maxLsn = log.getMaxLsn();
-                if (nextLsn.isNull() || maxLsn.isNull()
-                        || nextLsn.compareTo(LogManagerImpl.FIRST_LSN) < 0
-                        || nextLsn.compareTo(maxLsn) > 0) {
-                    return null;
-                }
-                rec = log.read(nextLsn);
-                nextLsn = rec.prevLsn;
-                if (rec.getDataLength() > 0) {
-                    break;
-                }
+        public synchronized void close() {
+            lifecycle.writeLock().lock();
+            try {
+                scans.remove(this);
+                nextLsn = new Lsn();
+            } finally {
+                lifecycle.writeLock().unlock();
             }
-            return rec;
-        }
-
-        public void close() {
         }
     }
 
@@ -3162,36 +3144,44 @@ public final class LogManagerImpl implements LogManager {
             if (logManager.isErrored() || logManager.isStopped()) {
                 return;
             }
-            logManager.lifecycle.readLock().lock();
+            // Take a finite upper bound. A file being copied is still owned
+            // by the archiver, even if a checkpoint has advanced past it.
+            int archived;
+            logManager.anchorLock.lock();
             try {
-                if (!logManager.isStopped()) {
-                    clean();
-                }
+                archived = logManager.anchor.archivedLogIndex;
             } finally {
-                logManager.lifecycle.readLock().unlock();
+                logManager.anchorLock.unlock();
             }
-        }
-
-        private void clean() {
-            Lsn oldestInterestingLsn = logManager.getOldestInterestingLsn();
-            int archivedLogIndex = oldestInterestingLsn.getIndex() - 1;
-            while (archivedLogIndex > 0) {
-                String name = logManager.anchor.archivePath.toString() + "/"
-                        + archivedLogIndex + ".log";
+            for (;;) {
+                // Let new readers register between deletions. Recheck both
+                // limits under the same lock that excludes open archive reads.
+                logManager.lifecycle.writeLock().lock();
                 try {
-                    logManager.storageFactory.delete(name);
-                    if (logManager.logger.isDebugEnabled()) {
-                        logManager.logger.debug(ArchiveCleaner.class,
-                                "run",
-                                "SIMPLEDBM-DEBUG: Removed archived log file "
-                                        + name);
+                    if (logManager.isStopped() || logManager.isErrored()
+                            || logManager.cleanedThrough >= archived) {
+                        return;
                     }
-                    // System.err.println("REMOVED ARCHIVED LOG FILE " + name);
-                } catch (StorageException e) {
-                    // e.printStackTrace();
-                    break;
+                    int index = logManager.cleanedThrough + 1;
+                    if (index >= logManager.getOldestInterestingLsn().getIndex()) {
+                        return;
+                    }
+                    for (Scan scan : logManager.scans) {
+                        if (index >= scan.firstRequiredFile()) {
+                            return;
+                        }
+                    }
+                    String name = logManager.anchor.archivePath.toString() + "/" + index + ".log";
+                    try {
+                        logManager.storageFactory.delete(name);
+                    } catch (StorageException e) {
+                        // Retry this file on the next pass.
+                        return;
+                    }
+                    logManager.cleanedThrough = index;
+                } finally {
+                    logManager.lifecycle.writeLock().unlock();
                 }
-                archivedLogIndex--;
             }
         }
     }

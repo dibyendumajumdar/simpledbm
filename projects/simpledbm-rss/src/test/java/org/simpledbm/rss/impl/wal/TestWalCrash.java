@@ -427,6 +427,8 @@ public class TestWalCrash extends BaseTestCase {
     }
 
     public void testShutdownWaitsForActiveCleaner() throws Exception {
+        // Slot reuse guarantees file 1 has finished archiving before cleanup.
+        properties.setProperty("log.group.files", "1");
         CrashStorage storage = formattedLog(Mode.BUFFERED);
         LogManagerImpl log = (LogManagerImpl) open(storage);
         append(log, 1);
@@ -743,6 +745,128 @@ public class TestWalCrash extends BaseTestCase {
             cleaner.run();
             assertFalse(storage.exists("./1.log"));
             checkCheckpoint(storage.crashImage(Mode.BUFFERED), begin, end, begin);
+        } finally {
+            log.shutdown();
+        }
+    }
+
+    private static void checkpointAcrossReuse(LogManager log) {
+        Lsn begin = append(log, 2);
+        Lsn end = append(log, 3);
+        log.setCheckpointLsn(begin, begin);
+        log.flush(end);
+    }
+
+    public void testForwardScanRetainsNextRecordAndMarker() {
+        properties.setProperty("log.group.files", "2");
+        CrashStorage storage = formattedLog(Mode.BUFFERED);
+        LogManagerImpl log = (LogManagerImpl) open(storage);
+        var cleaner = new LogManagerImpl.ArchiveCleaner(log);
+        LogReader reader = log.getForwardScanningReader(null);
+        try {
+            assertNull(reader.getNext());
+            Lsn first = append(log, 1);
+            Lsn next = log.insert(new byte[] {42}, 1);
+            log.flush(next);
+            assertEquals(first, reader.getNext().getLsn());
+            checkpointAcrossReuse(log);
+            assertTrue(storage.exists("./1.log"));
+            cleaner.run();
+            assertTrue(storage.exists("./1.log"));
+            assertEquals(next, reader.getNext().getLsn());
+            cleaner.run();
+            assertTrue(storage.exists("./1.log"));
+            assertEquals(new Lsn(2, 17), reader.getNext().getLsn());
+            cleaner.run();
+            assertFalse(storage.exists("./1.log"));
+            assertEquals(new Lsn(3, 17), reader.getNext().getLsn());
+            assertNull(reader.getNext());
+            LogReader expired = log.getForwardScanningReader(null);
+            assertThrows(LogException.class, expired::getNext);
+            expired.close();
+        } finally {
+            reader.close();
+            log.shutdown();
+        }
+    }
+
+    public void testBackwardScanRetainsHistoryUntilClose() {
+        properties.setProperty("log.group.files", "2");
+        CrashStorage storage = formattedLog(Mode.BUFFERED);
+        LogManagerImpl log = (LogManagerImpl) open(storage);
+        var cleaner = new LogManagerImpl.ArchiveCleaner(log);
+        try {
+            Lsn first = append(log, 1);
+            checkpointAcrossReuse(log);
+            LogReader backward = log.getBackwardScanningReader(null);
+            cleaner.run();
+            assertTrue(storage.exists("./1.log"));
+            assertEquals(new Lsn(3, 17), backward.getNext().getLsn());
+            cleaner.run();
+            assertTrue(storage.exists("./1.log"));
+            LogReader other = log.getForwardScanningReader(first);
+            checkScan(backward, new Lsn(2, 17), first);
+            cleaner.run();
+            assertTrue(storage.exists("./1.log"));
+            other.close();
+            other.close();
+            cleaner.run();
+            assertFalse(storage.exists("./1.log"));
+            assertNull(other.getNext());
+            LogReader expired = log.getBackwardScanningReader(null);
+            assertEquals(new Lsn(3, 17), expired.getNext().getLsn());
+            assertEquals(new Lsn(2, 17), expired.getNext().getLsn());
+            assertThrows(LogException.class, expired::getNext);
+            expired.close();
+        } finally {
+            log.shutdown();
+        }
+    }
+
+    public void testDirectReadKeepsArchiveUntilHandleCloses() throws Exception {
+        properties.setProperty("log.group.files", "2");
+        CrashStorage storage = formattedLog(Mode.BUFFERED);
+        LogManagerImpl log = (LogManagerImpl) open(storage);
+        var closing = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        try {
+            Lsn first = append(log, 1);
+            checkpointAcrossReuse(log);
+            storage.beforeClose = name -> {
+                if (name.equals("./1.log")) {
+                    closing.countDown();
+                    awaitRelease(release);
+                }
+            };
+            var read = new FutureTask<>(() -> log.read(first));
+            Thread.ofPlatform().start(read);
+            assertTrue(closing.await(5, TimeUnit.SECONDS));
+            var cleaner = new FutureTask<Void>(new LogManagerImpl.ArchiveCleaner(log), null);
+            awaitParked(Thread.ofPlatform().start(cleaner));
+            assertTrue(storage.exists("./1.log"));
+            release.countDown();
+            assertArrayEquals(record(1), read.get(5, TimeUnit.SECONDS).getData());
+            cleaner.get(5, TimeUnit.SECONDS);
+            assertFalse(storage.exists("./1.log"));
+            assertThrows(LogException.class, () -> log.read(first));
+        } finally {
+            release.countDown();
+            log.shutdown();
+        }
+    }
+
+    public void testFailedScanReleasesHistory() {
+        properties.setProperty("log.group.files", "2");
+        CrashStorage storage = formattedLog(Mode.BUFFERED);
+        LogManagerImpl log = (LogManagerImpl) open(storage);
+        try {
+            append(log, 1);
+            checkpointAcrossReuse(log);
+            LogReader reader = log.getForwardScanningReader(new Lsn(1, 18));
+            assertThrows(LogException.class, reader::getNext);
+            new LogManagerImpl.ArchiveCleaner(log).run();
+            assertFalse(storage.exists("./1.log"));
+            reader.close();
         } finally {
             log.shutdown();
         }

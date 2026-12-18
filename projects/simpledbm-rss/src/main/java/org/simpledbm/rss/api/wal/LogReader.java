@@ -40,12 +40,18 @@ package org.simpledbm.rss.api.wal;
 public interface LogReader {
 
     /**
-     * Get the next Log Record
+     * Returns the next user record, skipping file markers. Returns null
+     * if closed or no record is currently available in this direction.
+     * A read failure releases retained history and closes the reader.
+     *
+     * @throws LogException if a required archive cannot be opened
      */
     LogRecord getNext();
 
     /**
-     * Close the reader.
+     * Releases the reader's claim on archive files. Safe to repeat.
+     * Always close in a finally block. A forward reader remains active
+     * at the current end so that it can observe subsequent appends.
      */
     void close();
 }

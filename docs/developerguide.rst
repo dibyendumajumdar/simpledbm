@@ -963,6 +963,18 @@ starting LSN can be specified; if this is not specified then the
 scanning will begin from the first or last record, depending upon
 whether it is a forward or backward scan.
 
+Always close a scan in a ``finally`` block. A forward scan retains the
+archive containing its next record or file marker. At the current end,
+``getNext()`` returns ``null`` and can be called again after more inserts.
+A backward scan starts at the specified record or the end seen when it
+opens. It retains all earlier files until it reaches the beginning,
+fails or closes. A long-running scan can exhaust archive storage.
+
+The default forward start is the original beginning of the log. If a
+required archive has already expired, reading it raises ``LogException``.
+A direct read protects the file only for that call. The returned record
+can still be used after the archive is deleted.
+
 Scans skip internal file markers. If the log ends at a marker after a
 crash, both ``getMaxLsn()`` and ``getDurableLsn()`` initially report the
 last data record. The next insert starts in the next logical file.

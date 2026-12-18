@@ -164,24 +164,22 @@ public interface LogManager {
     void flush();
 
     /**
-     * Obtains a forward scanning reader with the start Lsn set to the specified
-     * Lsn. If the startLsn is <code>null</code>, reading will start at the
-     * beginning of the Log. Note that log files typically get archived and
-     * removed after some time, so it may not be possible to access old log
-     * records beyond a point.
-     * 
-     * @param startLsn LSN to start reading from
+     * Reads inclusively from startLsn, or from the original beginning for
+     * null. The reader can see later appends even after returning null.
+     * An expired starting record causes a read error. Close the reader
+     * in a finally block to release its retained history.
+     *
+     * @param startLsn first record to read, or null
      */
     LogReader getForwardScanningReader(Lsn startLsn);
 
     /**
-     * Obtains a backward scanning reader with the start Lsn set to the
-     * specified Lsn. If the startLsn is <code>null</code>, reading will start
-     * at the end of the Log. Note that log files typically get archived and
-     * removed after some time, so it may not be possible to access old log
-     * records beyond a point.
-     * 
-     * @param startLsn The LSN to read from
+     * Reads backwards inclusively from startLsn, or from the current end
+     * for null. Earlier archives are retained until the reader reaches
+     * the beginning, fails or closes. Already expired history causes a
+     * read error when reached. Close the reader in a finally block.
+     *
+     * @param startLsn first record to read, or null
      */
     LogReader getBackwardScanningReader(Lsn startLsn);
 
