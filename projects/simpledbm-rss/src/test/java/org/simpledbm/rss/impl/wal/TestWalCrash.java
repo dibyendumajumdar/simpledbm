@@ -369,6 +369,190 @@ public class TestWalCrash extends BaseTestCase {
         }
     }
 
+    private static void awaitParked(Thread thread) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (thread.isAlive() && System.nanoTime() < deadline) {
+            var state = thread.getState();
+            if (state == Thread.State.WAITING || state == Thread.State.TIMED_WAITING) {
+                return;
+            }
+            Thread.yield();
+        }
+        fail("Expected blocked worker, got " + thread.getState());
+    }
+
+    public void testShutdownCutsOffAdmissionAndDrainsAcceptedTail() throws Exception {
+        CrashStorage storage = formattedLog(Mode.BUFFERED);
+        LogManagerImpl log = (LogManagerImpl) open(storage);
+        Lsn first = append(log, 1);
+        var forcing = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        storage.before = event -> {
+            if (event.operation() == Operation.FORCE && forcing.getCount() != 0) {
+                forcing.countDown();
+                awaitRelease(release);
+            }
+        };
+        var writer = new FutureTask<Void>(() -> log.flush(first), null);
+        Thread.ofPlatform().start(writer);
+        var shutdown = new FutureTask<Void>(log::shutdown, null);
+        Lsn second;
+        try {
+            assertTrue(forcing.await(5, TimeUnit.SECONDS));
+            second = append(log, 2);
+            var queued = new FutureTask<Void>(() -> log.flush(second), null);
+            awaitParked(Thread.ofPlatform().start(queued));
+            awaitParked(Thread.ofPlatform().start(shutdown));
+            assertTrue(log.isStopped());
+            assertThrows(LogException.class, () -> log.insert(new byte[] {3}, 1));
+            assertThrows(LogException.class, () -> log.read(first));
+            assertThrows(LogException.class, () -> log.setCheckpointLsn(first, first));
+            assertThrows(LogException.class, log::flush);
+            release.countDown();
+            writer.get(5, TimeUnit.SECONDS);
+            assertTrue(assertThrows(ExecutionException.class,
+                    () -> queued.get(5, TimeUnit.SECONDS)).getCause() instanceof LogException);
+            shutdown.get(5, TimeUnit.SECONDS);
+        } finally {
+            release.countDown();
+            log.shutdown();
+        }
+        assertThrows(LogException.class, log::start);
+        var recovered = open(storage.crashImage(Mode.BUFFERED));
+        try {
+            checkScan(recovered.getForwardScanningReader(null), first, second);
+        } finally {
+            recovered.shutdown();
+        }
+    }
+
+    public void testShutdownWaitsForActiveCleaner() throws Exception {
+        CrashStorage storage = formattedLog(Mode.BUFFERED);
+        LogManagerImpl log = (LogManagerImpl) open(storage);
+        append(log, 1);
+        Lsn begin = append(log, 2);
+        log.setCheckpointLsn(begin, begin);
+        log.flush();
+        var deleting = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        storage.beforeDelete = () -> {
+            deleting.countDown();
+            awaitRelease(release);
+        };
+        var cleaner = new FutureTask<Void>(new LogManagerImpl.ArchiveCleaner(log), null);
+        Thread.ofPlatform().start(cleaner);
+        try {
+            assertTrue(deleting.await(5, TimeUnit.SECONDS));
+            var shutdown = new FutureTask<Void>(log::shutdown, null);
+            awaitParked(Thread.ofPlatform().start(shutdown));
+            assertTrue(log.isStopped());
+            release.countDown();
+            cleaner.get(5, TimeUnit.SECONDS);
+            shutdown.get(5, TimeUnit.SECONDS);
+        } finally {
+            release.countDown();
+            log.shutdown();
+        }
+    }
+
+    public void testInterruptedShutdownJoinsArchiveBeforeClose() throws Exception {
+        CrashStorage storage = pendingArchives(2, 1, 2);
+        var paused = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var closed = new CountDownLatch(1);
+        long starter = Thread.currentThread().threadId();
+        storage.before = event -> {
+            if (event.thread() != starter && event.operation() == Operation.FORCE
+                    && event.name().equals("ctl.1")) {
+                paused.countDown();
+                awaitRelease(release);
+            }
+        };
+        LogManager log = open(storage);
+        try {
+            assertTrue(paused.await(5, TimeUnit.SECONDS));
+            storage.beforeClose = name -> {
+                if (name.equals("ctl.0")) {
+                    closed.countDown();
+                }
+            };
+            var shutdown = new FutureTask<Boolean>(() -> {
+                var error = assertThrows(LogException.class, log::shutdown);
+                assertTrue(error.getCause() instanceof InterruptedException);
+                return Thread.currentThread().isInterrupted();
+            });
+            Thread thread = Thread.ofPlatform().start(shutdown);
+            awaitParked(thread);
+            thread.interrupt();
+            awaitParked(thread);
+            assertEquals(1L, closed.getCount());
+            release.countDown();
+            assertTrue(shutdown.get(5, TimeUnit.SECONDS));
+            assertEquals(0L, closed.getCount());
+        } finally {
+            release.countDown();
+            log.shutdown();
+        }
+    }
+
+    public void testShutdownReportsWriterAndCloseFailures() {
+        CrashStorage storage = formattedLog(Mode.BUFFERED);
+        LogManagerImpl log = (LogManagerImpl) open(storage);
+        log.insert(new byte[] {1}, 1);
+        var force = new IllegalStateException("Scheduled force failed");
+        var close = new IllegalStateException("Control close failed");
+        storage.before = event -> {
+            if (event.operation() == Operation.FORCE) {
+                throw force;
+            }
+        };
+        var writer = new LogManagerImpl.LogWriter(log);
+        writer.run();
+        assertTrue(log.isErrored());
+        var closed = new ArrayList<String>();
+        storage.beforeClose = name -> {
+            closed.add(name);
+            if (name.equals("ctl.0")) {
+                throw close;
+            }
+        };
+        var failure = assertThrows(LogException.class, log::shutdown);
+        assertSame(force, failure.getCause());
+        assertEquals(1, failure.getSuppressed().length);
+        assertSame(close, failure.getSuppressed()[0]);
+        assertTrue(closed.contains("ctl.1"));
+    }
+
+    public void testShutdownReportsFailedFinalForce() {
+        CrashStorage storage = formattedLog(Mode.BUFFERED);
+        LogManager log = open(storage);
+        Lsn first = log.insert(new byte[] {1}, 1);
+        log.flush(first);
+        log.insert(new byte[] {2}, 1);
+        var failure = new IllegalStateException("Final force failed");
+        storage.before = event -> {
+            if (event.operation() == Operation.FORCE) {
+                throw failure;
+            }
+        };
+        assertSame(failure, assertThrows(LogException.class, log::shutdown).getCause());
+        assertEquals(first, log.getDurableLsn());
+        log.shutdown();
+        assertThrows(LogException.class, log::start);
+        storage.before = event -> fail("Unexpected I/O after shutdown " + event);
+        storage.beforeDelete = () -> fail("Unexpected cleanup after shutdown");
+        new LogManagerImpl.LogWriter((LogManagerImpl) log).run();
+        new LogManagerImpl.ArchiveCleaner((LogManagerImpl) log).run();
+        assertThrows(LogException.class, () -> log.read(first));
+        assertThrows(LogException.class, log::flush);
+        LogManager recovered = open(storage.crashImage(Mode.BUFFERED));
+        try {
+            assertEquals(first, recovered.getMaxLsn());
+        } finally {
+            recovered.shutdown();
+        }
+    }
+
     public void testAcknowledgedRecordSurvivesCrash() {
         checkAcknowledgedRecord(Mode.SYNCHRONOUS);
         checkAcknowledgedRecord(Mode.BUFFERED);
@@ -641,7 +825,7 @@ public class TestWalCrash extends BaseTestCase {
                 assertEquals(first, log.getDurableLsn());
             }
         } finally {
-            log.shutdown();
+            assertThrows(LogException.class, log::shutdown);
         }
     }
 
@@ -811,7 +995,11 @@ public class TestWalCrash extends BaseTestCase {
             }
         } finally {
             storage.before = event -> {};
-            log.shutdown();
+            if (!mapped) {
+                assertThrows(LogException.class, log::shutdown);
+            } else {
+                log.shutdown();
+            }
         }
 
         for (int pass = 0; pass < 2; pass++) {
@@ -1193,7 +1381,11 @@ public class TestWalCrash extends BaseTestCase {
             }
         } finally {
             release.countDown();
-            log.shutdown();
+            if (fail) {
+                assertThrows(LogException.class, log::shutdown);
+            } else {
+                log.shutdown();
+            }
         }
     }
 
@@ -1219,7 +1411,7 @@ public class TestWalCrash extends BaseTestCase {
                 restarted.shutdown();
             }
         } finally {
-            log.shutdown();
+            assertThrows(LogException.class, log::shutdown);
         }
     }
 
@@ -1434,7 +1626,7 @@ public class TestWalCrash extends BaseTestCase {
             assertEquals(1, ((LogManagerImpl) log).anchor.currentLogIndex);
             image = storage.crashImage(Mode.BUFFERED);
         } finally {
-            log.shutdown();
+            assertThrows(LogException.class, log::shutdown);
         }
         LogManager recovered = open(image);
         try {

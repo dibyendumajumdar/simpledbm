@@ -94,15 +94,15 @@ implemented fixes from scenarios still to investigate.
 | WAL-009 | Fixed | [Flush interval and buffer threshold](#wal-009-flush-interval-and-buffer-threshold). Restore the six-second delay and derive the threshold from the opened log. |
 | WAL-010 | Fixed | [Repeated buffer scans](#wal-010-repeated-buffer-scans). Resume at the physical cursor in each buffer's ordered map. |
 | WAL-011 | Fixed | [Flush completion](#wal-011-flush-completion). Bound the batch at entry and verify durable coverage. |
-| WAL-012 | Open | [Shutdown returned normally after a failed final force](#follow-up-probes). |
+| WAL-012 | Fixed | [Shutdown and failure reporting](#wal-012-shutdown-and-failure-reporting). Drain admitted work and report failures after cleanup. |
 | WAL-013 | Open | [Cleanup deleted an active scan's next record](#follow-up-probes). |
 
 ## Follow-up probes
 
 An isolated JDK 25 probe against `23ea67b2` used the real WAL with
 [CrashStorage](#storage-fault-tests) in buffered mode, default two-file
-groups and a 3,600-second background delay. WAL-012 and WAL-013 still
-need permanent regression tests. See the [next correctness pass](WAL-REQUIREMENTS.md#next-correctness-pass)
+groups and a 3,600-second background delay. WAL-013 still needs
+a permanent regression test. See the [next correctness pass](WAL-REQUIREMENTS.md#next-correctness-pass)
 for expected outcomes and related cases.
 
 | ID | Reproduction | Observed result |
@@ -136,6 +136,44 @@ addresses, an append during a multi-buffer flush, overlapping requests
 with successful and failed forces, and publication of a checkpoint whose
 end was already durable. The overlap tests inspect the durable image
 before the second force and after it returns.
+
+## WAL-012 Shutdown and failure reporting
+
+The [probe](#follow-up-probes) reproduced a failed final force that was
+only logged. The original shutdown also allowed new work during the
+drain and could close files while workers still used them.
+
+1. Set the stop flag and cancel future writer and cleaner runs. Reads,
+   checkpoint registration and cleanup take a shared lifecycle lock and
+   check admission inside it. Shutdown takes it exclusively to wait for
+   those operations. Each scan read uses the same protection. Retaining
+   history between reads remains WAL-013.
+2. Sample the tail under the buffer lock. Inserts recheck admission under
+   that lock, including after pressure flushing. An admitted insert must
+   finish publishing before the snapshot. Later attempts fail.
+3. Wait for the active writer under the flush lock. Queued public flushes
+   recheck admission and fail. The private drain can still switch files
+   and publish a checkpoint. A failed worker or unsafe switch prevents
+   another attempt and makes shutdown fail.
+4. Stop the archive executor after the final possible switch. Wait through
+   interruption until termination, close all log and control handles and
+   restore interrupt status. Report the first recorded failure as the
+   cause of LogException and attach subsequent failures as suppressed
+   exceptions. A previous fatal switch already reported to a foreground
+   caller can leave only the failed state to report.
+
+A stopped instance cannot restart. A repeated shutdown skips cleanup.
+The [server](main.md) propagates failures and releases its database lock.
+A permanently stuck storage call can still block shutdown. The archive
+wait interval is no deadline for closing handles owned by active workers.
+
+TestWalCrash pauses a force with a queued flush and an accepted successor,
+reopens the drained image, fails a final force, interrupts an archive wait,
+blocks a cleaner and combines a scheduled force failure with a close error.
+Existing switch and archive fault tests also require shutdown to report a
+terminal error. For a native port, keep the manager alive until all callers
+have returned, including rejected waiters. Join workers before destroying
+locks or freeing buffers and file handles.
 
 ## First-pass tests
 

@@ -46,6 +46,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 import org.simpledbm.common.api.exception.ExceptionHandler;
 import org.simpledbm.common.api.exception.SimpleDBMException;
@@ -360,6 +361,11 @@ public final class LogManagerImpl implements LogManager {
      */
     private volatile boolean stopped;
 
+    // Outermost lock for reads, checkpoint registration and cleanup. Inserts
+    // and writers already have exclusive admission points in bufferLock
+    // and flushLock respectively. The archiver has its own executor to join.
+    private final ReentrantReadWriteLock lifecycle = new ReentrantReadWriteLock();
+
     // Only a flush covering the complete checkpoint may publish this pair.
     private record PendingCheckpoint(Lsn begin, Lsn oldest, Lsn through) {}
     private volatile PendingCheckpoint pendingCheckpoint;
@@ -479,7 +485,7 @@ public final class LogManagerImpl implements LogManager {
     private final ReentrantLock[] readLocks;
 
     /**
-     * Exceptions encountered by background threads are recorded here.
+     * Worker and shutdown failures, reported after all handles are closed.
      */
     private final List<Exception> exceptions = Collections
             .synchronizedList(new LinkedList<Exception>());
@@ -500,12 +506,6 @@ public final class LogManagerImpl implements LogManager {
      * Specifies the interval between log flushes in seconds. Thread safe.
      */
     private final int logFlushInterval;
-
-    /**
-     * As the ArchiverRequestHandler executes in a thread pool, we need a way of
-     * telling it to stop.
-     */
-    volatile boolean stopArchiver = false;
 
     // Write Ahead Log Manager messages
     static Message m_EW0001 = new Message('R', 'W', MessageType.ERROR, 1,
@@ -622,6 +622,8 @@ public final class LogManagerImpl implements LogManager {
         }
 
         try {
+            // Pressure flushing may have released bufferLock across shutdown.
+            assertIsOpen();
             anchorLock.lock();
             try {
                 Lsn nextLsn = advanceToNextRecord(anchor.currentLsn, reclen);
@@ -726,7 +728,7 @@ public final class LogManagerImpl implements LogManager {
          * log is scanned in order to locate the End of Log. See {@link #scanToEof}
          * for details of why this is necessary.
          */
-        if (started || errored) {
+        if (started || stopped || errored) {
             exceptionHandler.errorThrow(getClass(), "start",
                     new LogException(new MessageInstance(m_EW0003)));
         }
@@ -744,7 +746,6 @@ public final class LogManagerImpl implements LogManager {
             closeCtlFiles();
             throw e;
         }
-        stopArchiver = false;
         setupBackgroundThreads();
         // Submit recovered work before allowing any new switches. Never
         // reset errored here: the worker may fail as soon as it starts.
@@ -752,69 +753,85 @@ public final class LogManagerImpl implements LogManager {
             submitArchiveRequest(request);
         }
         started = true;
-        stopped = false;
     }
 
     /* (non-Javadoc)
      * @see org.simpledbm.rss.api.wal.LogManager#shutdown()
      */
     public final synchronized void shutdown() {
+        if (!started) {
+            return;
+        }
         stopped = true;
-        if (started) {
-            /*
-             * We shutdown the flush service before attempting to flush the Log -
-             * to avoid unnecessary conflicts.
-             */
-            flushService.cancel(false);
-            logger.info(this.getClass(), "shutdown",
-                    new MessageInstance(m_IW0030).toString());
-            if (!errored) {
-                try {
-                    flush();
-                } catch (Exception e) {
-                    logger.error(getClass(), "shutdown",
-                            new MessageInstance(m_EW0004).toString(), e);
-                }
+        flushService.cancel(false);
+        archiveCleaner.cancel(false);
+
+        // Cancellation alone does not join a cleaner already deleting a file.
+        Lsn tail;
+        lifecycle.writeLock().lock();
+        try {
+            // Include any insert that passed its admission check before stop.
+            bufferLock.lock();
+            try {
+                tail = anchor.maxLsn;
+            } finally {
+                bufferLock.unlock();
             }
-            archiveCleaner.cancel(false);
-            logger.info(this.getClass(), "shutdown",
-                    new MessageInstance(m_IW0031).toString());
-            archiveService.shutdown();
+        } finally {
+            lifecycle.writeLock().unlock();
+        }
+        logger.info(getClass(), "shutdown", new MessageInstance(m_IW0031).toString());
+
+        flushLock.lock();
+        try {
+            logger.info(getClass(), "shutdown", new MessageInstance(m_IW0030).toString());
+            if (!errored) {
+                // Only this private drain can start a flush after admission closes.
+                handleFlushRequest_(new FlushRequest(tail));
+            }
+        } catch (RuntimeException e) {
+            exceptions.add(e);
+        } finally {
+            flushLock.unlock();
+        }
+
+        // A final switch can enqueue work. Keep every handle live until the
+        // executor has completed even if the caller is interrupted.
+        archiveService.shutdown();
+        boolean interrupted = false;
+        while (!archiveService.isTerminated()) {
             try {
                 archiveService.awaitTermination(60, TimeUnit.SECONDS);
-            } catch (InterruptedException e1) {
-                logger.error(getClass(), "shutdown",
-                        new MessageInstance(m_EW0004).toString(), e1);
+            } catch (InterruptedException e) {
+                if (!interrupted) {
+                    exceptions.add(e);
+                }
+                interrupted = true;
             }
-            logger.info(this.getClass(), "shutdown",
-                    new MessageInstance(m_IW0034).toString());
-            archiveLock.lock();
-            try {
-                /*
-                 * Hold the archive lock while closing logs because
-                 * archiving can take a while to finish, and if we start
-                 * closing the log files while archiving is active, it will
-                 * cause null pointer exceptions, and potentially corrupt the
-                 * log archives.
-                 * <p>
-                 * Holding the archiveLock ensures that:
-                 * a) we start after any archive action is over.
-                 * b) while we are closing logs new archives cannot start.
-                 */
-                stopArchiver = true;
-                closeLogFiles();
-                closeCtlFiles();
-            } finally {
-                archiveLock.unlock();
+        }
+        // A termination signal racing an interrupt can return normally with
+        // the interrupt flag set. Clear it for close and restore it below.
+        if (Thread.interrupted() && !interrupted) {
+            exceptions.add(new InterruptedException("Interrupted during WAL shutdown"));
+            interrupted = true;
+        }
+        logger.info(getClass(), "shutdown", new MessageInstance(m_IW0034).toString());
+        closeLogFiles();
+        closeCtlFiles();
+        started = false;
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+        logger.info(getClass(), "shutdown", new MessageInstance(m_IW0032).toString());
+        if (!exceptions.isEmpty()) {
+            LogException failure = new LogException(new MessageInstance(m_EW0004), exceptions.get(0));
+            for (int i = 1; i < exceptions.size(); i++) {
+                failure.addSuppressed(exceptions.get(i));
             }
-            logger.info(this.getClass(), "shutdown",
-                    new MessageInstance(m_IW0032).toString());
-            /*
-             * TODO // move this to the beginning Let us first set the flag so
-             * that further client requests will not be entertained.
-             * FIXME Is it legal to invoke start() after shutdown()?
-             */
-            started = false;
+            throw failure;
+        }
+        if (errored) {
+            throw new LogException(new MessageInstance(m_EW0004));
         }
     }
 
@@ -850,6 +867,16 @@ public final class LogManagerImpl implements LogManager {
 
     @Override
     public final void setCheckpointLsn(Lsn lsn, Lsn oldestInterestingLsn) {
+        lifecycle.readLock().lock();
+        try {
+            assertIsOpen();
+            registerCheckpoint(lsn, oldestInterestingLsn);
+        } finally {
+            lifecycle.readLock().unlock();
+        }
+    }
+
+    private void registerCheckpoint(Lsn lsn, Lsn oldestInterestingLsn) {
         anchorWriteLock.lock();
         try {
             anchorLock.lock();
@@ -1381,6 +1408,9 @@ public final class LogManagerImpl implements LogManager {
                     try {
                         files[i][j].close();
                     } catch (Exception e) {
+                        if (stopped) {
+                            exceptions.add(e);
+                        }
                         logger.error(getClass(), "closeLogFiles",
                                 new MessageInstance(m_EW0014).toString(), e);
                     }
@@ -1413,6 +1443,9 @@ public final class LogManagerImpl implements LogManager {
                 try {
                     ctlFiles[i].close();
                 } catch (Exception e) {
+                    if (stopped) {
+                        exceptions.add(e);
+                    }
                     logger.error(getClass(), "closeCtlFiles",
                             new MessageInstance(m_EW0015).toString(), e);
                 }
@@ -1449,6 +1482,15 @@ public final class LogManagerImpl implements LogManager {
     }
 
     private void assertIsOpen() {
+        if (stopped) {
+            throw new LogException(new MessageInstance(m_EW0016));
+        }
+        assertHealthy();
+    }
+
+    // An admitted writer, including the shutdown drain, can still switch
+    // files and publish a checkpoint after the admission cutoff.
+    private void assertHealthy() {
         if (!started || errored) {
             exceptionHandler.errorThrow(getClass(), "assertIsOpen",
                     new LogException(new MessageInstance(m_EW0016)));
@@ -1510,7 +1552,7 @@ public final class LogManagerImpl implements LogManager {
                     throw new LogException(new MessageInstance(m_EW0018), e);
                 }
             }
-            assertIsOpen();
+            assertHealthy();
             index = Math.incrementExact(anchor.currentLogIndex);
             next = reusableSlots.removeFirst();
             assert anchor.fileStatus[next] == LOG_FILE_UNUSED;
@@ -1522,7 +1564,7 @@ public final class LogManagerImpl implements LogManager {
         prepareLogFiles(next, index);
         anchorWriteLock.lock();
         try {
-            assertIsOpen();
+            assertHealthy();
             ByteBuffer bb;
             anchorLock.lock();
             try {
@@ -1750,7 +1792,7 @@ public final class LogManagerImpl implements LogManager {
     private void publishCheckpoint() {
         anchorWriteLock.lock();
         try {
-            assertIsOpen();
+            assertHealthy();
             PendingCheckpoint checkpoint = pendingCheckpoint;
             ByteBuffer bb;
             anchorLock.lock();
@@ -1949,7 +1991,13 @@ public final class LogManagerImpl implements LogManager {
     }
 
     public final LogRecordImpl read(Lsn lsn) {
-        return doRead(lsn);
+        lifecycle.readLock().lock();
+        try {
+            assertIsOpen();
+            return doRead(lsn);
+        } finally {
+            lifecycle.readLock().unlock();
+        }
     }
 
     private byte[] readLogRecordData(StorageContainer container, Lsn lsn,
@@ -2166,7 +2214,7 @@ public final class LogManagerImpl implements LogManager {
                 }
                 record = doRead(next, ByteBuffer.wrap(bytes));
             } else {
-                record = read(next);
+                record = doRead(next);
             }
             previous = next;
             if (record.getDataLength() == 0) {
@@ -2174,7 +2222,7 @@ public final class LogManagerImpl implements LogManager {
                 if (next.equals(anchor.durableLsn)) {
                     lastData = record.prevLsn;
                     if (lastData.getIndex() != next.getIndex() || !lastData.lessThan(next)
-                            || !advanceToNextRecord(lastData, read(lastData).getLength()).equals(next)) {
+                            || !advanceToNextRecord(lastData, doRead(lastData).getLength()).equals(next)) {
                         throw new LogException(new MessageInstance(m_EW0021, next));
                     }
                 }
@@ -3114,6 +3162,17 @@ public final class LogManagerImpl implements LogManager {
             if (logManager.isErrored() || logManager.isStopped()) {
                 return;
             }
+            logManager.lifecycle.readLock().lock();
+            try {
+                if (!logManager.isStopped()) {
+                    clean();
+                }
+            } finally {
+                logManager.lifecycle.readLock().unlock();
+            }
+        }
+
+        private void clean() {
             Lsn oldestInterestingLsn = logManager.getOldestInterestingLsn();
             int archivedLogIndex = oldestInterestingLsn.getIndex() - 1;
             while (archivedLogIndex > 0) {
@@ -3161,11 +3220,15 @@ public final class LogManagerImpl implements LogManager {
             if (logManager.isErrored() || logManager.isStopped()) {
                 return;
             }
+            logManager.flushLock.lock();
             try {
-                logManager.flush();
+                if (logManager.started && !logManager.stopped && !logManager.errored) {
+                    logManager.handleFlushRequest_(new FlushRequest(logManager.getMaxLsn()));
+                }
             } catch (Exception e) {
-                logManager.logException(LogWriter.class, "run",
-                        m_EW0026, e);
+                logManager.logException(LogWriter.class, "run", m_EW0026, e);
+            } finally {
+                logManager.flushLock.unlock();
             }
         }
     }
@@ -3193,10 +3256,7 @@ public final class LogManagerImpl implements LogManager {
         }
 
         public void run() {
-            /*
-             * TODO Need to validate that this is the right thing to do.
-             */
-            if (logManager.isErrored() || logManager.stopArchiver) {
+            if (logManager.isErrored()) {
                 return;
             }
             try {

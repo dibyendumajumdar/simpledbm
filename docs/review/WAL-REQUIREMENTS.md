@@ -2,7 +2,7 @@
 
 [RSS review plan](REVIEW-PLAN.md) | [WAL findings and design options](wal.md)
 
-Updated 18 December 2026 after WAL-011. The [remaining work](#remaining-work) is the proposed review
+Updated 18 December 2026 after WAL-012. The [remaining work](#remaining-work) is the proposed review
 order. [R1–R7](#contract) remain the acceptance baseline for the Java
 implementation and a future native port.
 
@@ -19,7 +19,7 @@ An inserter can already assign the next logical file index and offset
 while the writer is switching physical files, provided buffer capacity
 remains. The [switch tests](wal.md#wal-001-prepare-the-successor-before-publication)
 demonstrate this at two I/O boundaries. Replacing the circular pool would
-still leave the shutdown and reader contracts to resolve.
+still leave reader retention to resolve.
 
 ### What the first pass established
 
@@ -33,21 +33,12 @@ still leave the shutdown and reader contracts to resolve.
 
 ### Next correctness pass
 
-[WAL-011](wal.md#wal-011-flush-completion) now covers flush completion
-and progress. Turn the remaining [probes](wal.md#follow-up-probes) into
-permanent tests. Keep public signatures and version 1 files compatible.
+[WAL-011](wal.md#wal-011-flush-completion) covers flush completion and
+[WAL-012](wal.md#wal-012-shutdown-and-failure-reporting) covers shutdown.
+Turn the remaining [reader probe](wal.md#follow-up-probes) into a permanent
+test. Keep public signatures and version 1 files compatible.
 
-1. **WAL-012 · Shutdown and failure reporting (R7).** `shutdown()` sets `stopped`
-   before its final flush, but `assertIsOpen()` checks `started` and
-   `errored`. The final flush exception is logged and the result of
-   waiting for archive termination is ignored. Pause a writer during
-   shutdown, race an insert and a queued flush, and inject a final
-   force failure. Verify an admission cutoff, observable failure,
-   completed or failed waiters and no I/O after close. Repeat with
-   a running cleaner and an interrupted archive wait. Check propagation
-   through server shutdown and define whether a stopped instance can
-   be started again.
-2. **WAL-013 · Reader lifetime and cleanup (R5–R6).** Both scan implementations
+1. **WAL-013 · Reader lifetime and cleanup (R5–R6).** Both scan implementations
    have empty `close()` methods. The cleaner uses the checkpoint limit
    alone. Hold a scan across slot reuse, a checkpoint and cleanup.
    Check both directions, individual reads racing deletion and release
@@ -55,14 +46,14 @@ permanent tests. Keep public signatures and version 1 files compatible.
    Decide the promised range, live versus snapshot behaviour, the
    result of starting at expired history and what happens when a
    long-running reader exhausts the retention budget.
-3. **Bounded append memory (R1–R3).** Measure peak occupied buffers
+2. **Bounded append memory (R1–R3).** Measure peak occupied buffers
    with a stalled writer and several producers. Include a record that
    needs an end marker and a new buffer, an exact fit and an oversized
    record. Define a byte or buffer budget including in-flight writes.
    Prove progress with capacity available and bounded waiting or an
    error at exhaustion. No producer may hold the append lock while
    waiting. Wake blocked producers on failure and shutdown.
-4. **Transaction recovery (R4–R6).** With the transaction manager,
+3. **Transaction recovery (R4–R6).** With the transaction manager,
    crash after durable prepare and before end. Define the outcome of
    that local transaction and its pending actions. Keep both forces
    until this is settled. Any relaxed commit mode needs a separate
@@ -327,7 +318,7 @@ provides the required guarantees.
 | Checkpoint, R5–R6 | Keep a long transaction and an older dirty page. Switch between B and E. Run cleanup before and after publication, including E already forced. Test pinned clean and dirty pages and redo with no dirty pages. | [BM-004 and BM-007](bm.md), [TX-001](tx.md), WAL-006 |
 | Partial writes, R4–R7 | Write selected siblings or maps, switch at allocation or link boundaries, and restart twice. Check keys, row bytes, slot reuse, allocation and compensation. | [B-tree restart](im.md#restart-coverage), [tuple restart](tuple.md#restart-coverage), [FSM extension](fsm.md) |
 | Switch and corruption, R5–R7 | Interrupt each header, control copy and archive transition. Restart with no free slot. Stall a reader across cleanup. Inject short reads, stale checksums, missing files and failure in one group. No silent truncation or reuse of required history. | WAL-001, WAL-002, WAL-004 |
-| Lifecycle, R2–R7 | Stop with queued flushes, blocked appenders and outstanding I/O. Verify a clean reopen or explicit failure, no stranded callers and no access after close. | `TestServer`, [buffer shutdown](bm.md), WAL-009 |
+| Lifecycle, R2–R7 | Stop with queued flushes, blocked appenders and outstanding I/O. Verify a clean reopen or explicit failure, no stranded callers and no access after close. | `TestServer`, [buffer shutdown](bm.md), WAL-009, WAL-012 |
 
 ## Benchmark criteria
 

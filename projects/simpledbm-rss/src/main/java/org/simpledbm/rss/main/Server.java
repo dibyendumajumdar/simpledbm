@@ -128,6 +128,7 @@ public class Server {
     private StorageContainer lock;
 
     private boolean started = false;
+    private boolean stopped;
 
     // Server messages
     static Message m_IV0001 = new Message('R', 'V', MessageType.INFO, 1,
@@ -366,18 +367,37 @@ public class Server {
      */
     public synchronized void shutdown() {
         assertStarted();
-
-        // Trace.dump();
-
-        transactionManager.shutdown();
-        bufferManager.shutdown();
-        logManager.shutdown();
-        storageManager.shutdown();
-        lockManager.shutdown();
-        if (platformAllocated) {
-            platform.shutdown();
+        if (stopped) {
+            return;
         }
-        unlockServerInstance();
+        // Cleanup runs once, even on failure. A new instance may own the
+        // database lock by the time the original caller retries shutdown.
+        stopped = true;
+
+        // A failed checkpoint or WAL drain must reach the caller, but must
+        // not strand the remaining services or the database lock.
+        RuntimeException failure = null;
+        Runnable[] steps = { transactionManager::shutdown, bufferManager::shutdown,
+                logManager::shutdown, storageManager::shutdown, lockManager::shutdown,
+                () -> {
+                    if (platformAllocated) {
+                        platform.shutdown();
+                    }
+                }, this::unlockServerInstance };
+        for (Runnable step : steps) {
+            try {
+                step.run();
+            } catch (RuntimeException e) {
+                if (failure == null) {
+                    failure = e;
+                } else if (failure != e) {
+                    failure.addSuppressed(e);
+                }
+            }
+        }
+        if (failure != null) {
+            throw failure;
+        }
         log.info(getClass(), "shutdown",
                 new MessageInstance(m_IV0002).toString());
     }

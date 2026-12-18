@@ -78,7 +78,8 @@ public interface LogManager {
     public final String LOGGER_NAME = "org.simpledbm.walogmgr";
 
     /**
-     * Start the LogMgr instance. This may initiate background threads.
+     * Starts this log manager and its background workers. After shutdown
+     * obtain a new manager from the factory to reopen the log.
      */
     void start();
 
@@ -185,7 +186,12 @@ public interface LogManager {
     LogReader getBackwardScanningReader(Lsn startLsn);
 
     /**
-     * Closes the Log and releases any resources allocated by the Log.
+     * Stops admission, forces accepted records, waits for workers and closes
+     * the log. A repeated call after cleanup returns without retrying the drain.
+     * An interrupted archive wait finishes cleanup and restores interrupt status.
+     *
+     * @throws LogException if shutdown cannot confirm durability, a worker
+     *         failed, the archive wait was interrupted or a file failed to close
      */
     void shutdown();
 

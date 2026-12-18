@@ -939,6 +939,21 @@ Typically, flush requests are issued by Transaction Manager, when a
 transaction commits or aborts, or by the Buffer Manager when it is
 about to write a dirty buffer.
 
+Closing the Log
+---------------
+
+Finish client work, checkpoint the database and drain dirty pages while
+the Log is still available. Calling ``shutdown()`` on the Log Manager
+stops admission, forces accepted records and waits for background I/O
+before closing files. An active flush can complete. A queued flush
+that has yet to acquire the writer lock will fail.
+
+Handle ``LogException`` from shutdown. A failed force can leave the last
+inserts absent after restart. An interrupted archive wait finishes cleanup
+and restores the interrupt flag before reporting failure. Repeating
+``shutdown()`` does not retry a failed drain. Obtain a new Log Manager
+from the factory to reopen the log.
+
 Reading Log records
 -------------------
 

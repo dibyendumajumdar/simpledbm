@@ -66,6 +66,8 @@ final class CrashStorage implements StorageContainerFactory {
     // Called outside the storage monitor so a stalled operation cannot
     // prevent an unrelated file operation or the capture of a crash image.
     volatile Consumer<Event> before = event -> {};
+    volatile Runnable beforeDelete = () -> {};
+    volatile Consumer<String> beforeClose = name -> {};
 
     CrashStorage(Mode mode) {
         this.mode = mode;
@@ -111,8 +113,11 @@ final class CrashStorage implements StorageContainerFactory {
         return files.containsKey(name);
     }
 
-    public synchronized void delete(String name) {
-        files.remove(name);
+    public void delete(String name) {
+        beforeDelete.run();
+        synchronized (this) {
+            files.remove(name);
+        }
     }
 
     public synchronized void drop() {
@@ -182,6 +187,7 @@ final class CrashStorage implements StorageContainerFactory {
         }
 
         public void close() {
+            beforeClose.accept(name);
             synchronized (CrashStorage.this) {
                 checkOpen();
                 closed = true;

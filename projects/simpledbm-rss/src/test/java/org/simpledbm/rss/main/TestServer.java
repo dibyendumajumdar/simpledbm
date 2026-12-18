@@ -42,11 +42,34 @@ import org.simpledbm.junit.BaseTestCase;
 import org.simpledbm.rss.api.tuple.TupleContainer;
 import org.simpledbm.rss.api.tuple.TupleInserter;
 import org.simpledbm.rss.api.tx.Transaction;
+import org.simpledbm.rss.api.wal.LogException;
+
+import static org.junit.Assert.assertThrows;
 
 public class TestServer extends BaseTestCase {
 
     public TestServer(String arg0) {
         super(arg0);
+    }
+
+    public void testFailedCheckpointReleasesServerLock() {
+        Properties properties = new Properties();
+        properties.setProperty("storage.basePath", "testdata/TestServerShutdown");
+        Server.create(properties);
+        Server server = new Server(properties);
+        server.start();
+        // Force the transaction manager's final checkpoint to encounter
+        // a closed WAL. The server must still release the database lock.
+        server.getLogManager().shutdown();
+        assertThrows(LogException.class, server::shutdown);
+        Server reopened = new Server(properties);
+        reopened.start();
+        try {
+            server.shutdown();
+        } finally {
+            reopened.shutdown();
+        }
+        Server.drop(properties);
     }
 
     public void testCase1() throws Exception {
@@ -177,6 +200,7 @@ public class TestServer extends BaseTestCase {
 
     public static Test suite() {
         TestSuite suite = new TestSuite();
+        suite.addTest(new TestServer("testFailedCheckpointReleasesServerLock"));
         suite.addTest(new TestServer("testCase1"));
         suite.addTest(new TestServer("testCase2"));
         suite.addTest(new TestServer("testCase3"));
