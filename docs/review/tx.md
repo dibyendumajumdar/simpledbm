@@ -172,6 +172,33 @@ discarded page caches. They do not simulate torn writes or power loss.
 For a native port, preserve the ordering of abort before compensation
 and end. Release abandoned actions only for the affected transaction.
 
+## Redo bounds in the port
+
+[ARIES](../references/Aries.pdf), figure 11 on page 125, advances the
+per-page redo bound to `Page.LSN + 1`. The Java implementation keeps a
+separate real recovery LSN because the incremented offset can be inside
+a record. The [replacement WAL contract](WAL-INTERFACE.md#lsns-and-aries-redo)
+preserves the optimisation with an exclusive comparison against the
+actual page LSN. Keep the initial recovery bound inclusive.
+
+Two tests in `TestTransactionManager2` check these rules with a real WAL.
+
+- `testRedoIncludesInitialRecoveryLsn` discards a page with one committed
+  update. Redo must apply the record exactly at the initial bound.
+- `testRedoSkipsThroughStoredPageLsn` puts the first three updates on disk
+  and leaves the fourth in a later log file. Recovery should fix the page
+  twice, once to discover its LSN and once for the fourth update. Counting
+  buffer fixes includes cache hits, so the test detects redundant page
+  access even when the final data is correct. It checks the checkpoint's
+  retention LSN against the stored page LSN, reads that record and restarts
+  again without writing the recovered page.
+
+In isolated runs, dropping the increment raised the fix count from two
+to three. Changing the initial comparison to strict skipped the only
+update. Saving the incremented offset as the real recovery position
+failed the checkpoint assertion. The tests depend on these outcomes
+and allow a port to implement the bound with a comparison.
+
 ## Follow-ups and portability
 
 - [WAL-005](wal.md#wal-005-honour-explicit-flush-requests) keeps both

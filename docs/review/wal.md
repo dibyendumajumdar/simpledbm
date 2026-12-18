@@ -1,6 +1,6 @@
 # Write-ahead log review
 
-[Review plan](REVIEW-PLAN.md) | [Remaining work](WAL-REQUIREMENTS.md#remaining-work) | 15 December 2026
+[Review plan](REVIEW-PLAN.md) | [Replacement interface](WAL-INTERFACE.md) | [Remaining work](WAL-REQUIREMENTS.md#remaining-work)
 
 ## Boundary
 
@@ -767,29 +767,30 @@ symbolic link creation, so the storage test skipped that check internally.
 
 **Recommendation for the eventual rewrite.** Allocate a fresh file for
 each successive logical file index in each group. Keep the existing
-file-index and offset LSN. Prepare one or two files ahead in the background
-as an initial reserve to keep allocation latency off the normal transaction
-path. Measure how much reserve is needed under sustained load.
+file-index and offset LSN. Assign LSNs in memory and allocate space on
+demand as the writer creates or extends files. The [replacement interface](WAL-INTERFACE.md)
+requires no preallocation. Measure rollover latency on the intended NVMe
+storage before adding a reserve.
 
 The [WAL-004 paired images](#wal-004-reused-slot-recovery) give a
-correctness reason to prefer this design. Require unwritten regions of
-each new file to read as zeros. No previous generation can then leave
+correctness reason to prefer this design. Allow files to grow as written.
+Any unwritten regions within a file must read as zeros. No previous generation can leave
 payload bytes at the tail. An unexpected file index in a nonzero record
 header must stop recovery. A torn append can still look like corruption,
 and an acknowledged record lost to zeros can still look unwritten.
 Distinguishing those cases reliably requires independent durable evidence.
 
 Stable names eliminate circular slot tracking, logical-to-physical
-remapping and the need to copy a sealed file just to free a slot. A prepared
-segment is empty and must never be mistaken for a valid continuation after
-restart. Define how the header, end marker, directory entry and control state
+remapping and the need to copy a sealed file just to free a slot. A newly
+created file alone cannot establish a valid continuation after restart.
+Define how the header, end marker, directory entry and control state
 become durable before relying on the successor. Test every intermediate state.
 
 Seal completed segments in place. Readers can locate them by LSN throughout
 their lifetime. Keep optional copies to separate archive storage independent
 of the normal switch. Retire a segment only after a durable checkpoint and
 recovery low-water mark allow it, active readers have released it and any
-required archive copy is safe. Specify the disk budget, reserve exhaustion,
+required archive copy is safe. Specify the disk budget, space exhaustion,
 allocation failure and shutdown behaviour. A slow archive can still exert
 backpressure when retention or capacity requires it.
 
@@ -801,8 +802,9 @@ encoding alone does not make the two layouts interchangeable.
 
 Use the same replayable append, flush, scan and crash scenarios for both
 implementations. Start with tiny segments and a deliberately stalled archive
-worker. Check forward and backward scans, durable prefixes and repeated
-restart. Identify expected outcomes independently of the current code.
+worker. Check forward scans, direct reads for undo, durable prefixes and
+repeated restart. Backward scans remain a Java compatibility test only.
+Identify expected outcomes independently of the current code.
 
 Benchmark the existing and candidate implementations with identical storage
 and durability settings before replacing the current one. Measure commit

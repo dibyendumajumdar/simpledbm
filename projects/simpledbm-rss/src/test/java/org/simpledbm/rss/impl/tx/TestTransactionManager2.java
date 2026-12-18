@@ -44,6 +44,7 @@ import java.util.concurrent.TimeUnit;
 
 import junit.framework.Test;
 import junit.framework.TestSuite;
+import org.simpledbm.common.api.info.LongStatistic;
 import org.simpledbm.common.api.locking.LockMode;
 import org.simpledbm.common.api.registry.ObjectFactory;
 import org.simpledbm.common.api.registry.ObjectRegistry;
@@ -1344,6 +1345,71 @@ public class TestTransactionManager2 extends BaseTestCase {
         return p;
     }
 
+    public void testRedoIncludesInitialRecoveryLsn() throws Exception {
+        Properties p = restartProperties();
+        try {
+            try (RestartStore db = new RestartStore(p, true)) {
+                Transaction trx = db.begin();
+                db.bits.changeBit(trx, 0, 17);
+                trx.commit();
+                // The only update is exactly the recovery LSN from analysis.
+                // Discard the dirty page so this record must be replayed.
+            }
+            try (RestartStore db = new RestartStore(p, false)) {
+                Transaction reader = db.begin();
+                assertEquals(17, db.bits.getBit(reader, 0));
+                reader.commit();
+            }
+        } finally {
+            new FileStorageContainerFactory(platform, p).drop();
+        }
+    }
+
+    public void testRedoSkipsThroughStoredPageLsn() throws Exception {
+        Properties p = restartProperties();
+        // Only one framed bit update fits per file.
+        p.setProperty("log.file.size", "192");
+        p.setProperty("log.flush.interval", "3600");
+        try {
+            Lsn stored;
+            try (RestartStore db = new RestartStore(p, true)) {
+                Transaction trx = db.begin();
+                // Analysis starts at the first update. The page on disk
+                // already includes the intermediate update and the third.
+                db.bits.changeBit(trx, 0, 11);
+                db.bits.changeBit(trx, 1, 22);
+                db.bits.changeBit(trx, 2, 33);
+                stored = trx.getLastLsn();
+                db.buffers.writeBuffers();
+                db.bits.changeBit(trx, 3, 44);
+                assertTrue(trx.getLastLsn().getIndex() > stored.getIndex());
+                trx.commit();
+            }
+
+            LongStatistic fixes = (LongStatistic) platform.getPlatformObjects(BufferManager.LOGGER_NAME)
+                    .getInformationManager().getStatistic("bufmgr.fixCount");
+            long before = fixes.get();
+            try (RestartStore db = new RestartStore(p, false)) {
+                // ARIES figure 11. Fix once to discover the stored page LSN,
+                // skip both intervening and equal records, then fix for redo.
+                assertEquals(2L, fixes.get() - before);
+                assertEquals(stored, db.wal.getOldestInterestingLsn());
+                assertEquals(stored, db.wal.read(stored).getLsn());
+            }
+            // Restart from the recovery checkpoint without writing the
+            // redone page. Its scan must start at a real record address.
+            try (RestartStore db = new RestartStore(p, false)) {
+                Transaction reader = db.begin();
+                for (int i = 0; i < 4; i++) {
+                    assertEquals((i + 1) * 11, db.bits.getBit(reader, i));
+                }
+                reader.commit();
+            }
+        } finally {
+            new FileStorageContainerFactory(platform, p).drop();
+        }
+    }
+
     public void testRestartPinnedPage() throws Exception {
         checkPinnedPageRestart(false);
     }
@@ -1665,6 +1731,8 @@ public class TestTransactionManager2 extends BaseTestCase {
         suite.addTest(new TestTransactionManager2("testBitMgrSingleThread"));
         suite.addTest(new TestTransactionManager2("testBitMgrSingleThreadRestart"));
         suite.addTest(new TestTransactionManager2("testTrxLocking"));
+        suite.addTest(new TestTransactionManager2("testRedoIncludesInitialRecoveryLsn"));
+        suite.addTest(new TestTransactionManager2("testRedoSkipsThroughStoredPageLsn"));
         suite.addTest(new TestTransactionManager2("testRestartPinnedPage"));
         suite.addTest(new TestTransactionManager2("testRestartAfterArchiveCleanup"));
         suite.addTest(new TestTransactionManager2("testRestartAfterLocalPrepare"));

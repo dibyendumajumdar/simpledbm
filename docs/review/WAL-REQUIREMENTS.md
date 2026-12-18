@@ -2,9 +2,10 @@
 
 [RSS review plan](REVIEW-PLAN.md) | [WAL findings and design options](wal.md)
 
-Updated 18 December 2026 after TX-006. The [remaining work](#remaining-work) is the proposed review
-order. [R1–R7](#contract) remain the acceptance baseline for the Java
-implementation and a future native port.
+Use [WAL-INTERFACE.md](WAL-INTERFACE.md) for the replacement contract.
+[R1-R7](#contract) below document the Java baseline and version 1
+compatibility requirements. Backward scans, physical predecessor links
+and implicit checkpoint-end registration are specific to that baseline.
 
 **The essential guarantee is a recoverable prefix of complete records.**
 A transaction can append quickly and request durability through a specific
@@ -14,18 +15,19 @@ for restart, in order, even across a file switch.
 
 ## Remaining work
 
-**Recommendation. Keep the current WAL for the next correctness pass.**
+**Keep the Java WAL as the reference for the port.** Carry the remaining
+storage decisions into the replacement design.
 An inserter can already assign the next logical file index and offset
 while the writer is switching physical files, provided buffer capacity
 remains. The [switch tests](wal.md#wal-001-prepare-the-successor-before-publication)
-demonstrate this at two I/O boundaries. Any replacement must preserve
-the same reader and recovery guarantees.
+demonstrate this at two I/O boundaries. Preserve that progress guarantee
+when the writer allocates a fresh file on demand.
 
 ### What the first pass established
 
 | Preserve | Evidence and limits |
 | --- | --- |
-| Stable LSNs, variable-length records and forward and backward recovery scans | [WAL-004 and WAL-007](wal.md#recovery-at-a-file-boundary) cover framing, sealed tails and read errors. Damage beyond the saved prefix can remain ambiguous. |
+| Stable LSNs, variable-length records, forward scans and direct reads for undo | [WAL-004 and WAL-007](wal.md#recovery-at-a-file-boundary) cover framing, sealed tails and read errors. Damage beyond the saved prefix can remain ambiguous. |
 | File preparation, publication and reuse | [WAL-001](wal.md#wal-001-prepare-the-successor-before-publication) and [WAL-002](wal.md#wal-002-resume-archiving-after-restart) cover interrupted switches and rebuilding archive work. The storage model assumes persistent file names. |
 | Forces before acknowledgement or page writes | [WAL-003](wal.md#wal-003-force-data-and-control-files), [WAL-005](wal.md#wal-005-honour-explicit-flush-requests) and [WAL-008](wal.md#wal-008-force-the-log-before-format-writes) cover local copies, eviction, cleaning and immediate FSM format writes. Keep allocation errors visible to the caller. |
 | Checkpoint publication and the recovery retention limit | [WAL-006](wal.md#wal-006-publish-only-complete-checkpoints) protects the previous checkpoint until publication succeeds. [WAL-013](wal.md#wal-013-reader-lifetime-and-cleanup) protects active readers. |
@@ -64,17 +66,17 @@ correctness pass before selecting a new layout.
 ### When to reconsider the design
 
 For the eventual rewrite, [prefer fresh, monotonically numbered files](wal.md#candidate-design)
-with zero-filled unwritten regions and a small reserve prepared in the
-background. This eliminates the stale payload ambiguity demonstrated by
+and allocate space when the writer needs it. Preallocation is optional.
+Fresh files eliminate the stale payload ambiguity demonstrated by
 WAL-004. Keep torn writes and loss of acknowledged data to zeros in the
 recovery tests. The current version 1 layout remains in use.
 
 First measure concurrent commit latency and physical forces with the
 current transaction barriers. Evaluate group commit independently of
 file layout. A read cache needs evidence of repeated reads after buffer
-reuse. Compare the circular pool with [prepared stable segments](wal.md#candidate-design)
+reuse. Compare the circular pool with [fresh files allocated on demand](wal.md#candidate-design)
 only under the same durability policy, including stalled archiving,
-reserve exhaustion and the [measurements below](#benchmark-criteria).
+disk exhaustion and the [measurements below](#benchmark-criteria).
 Consider a layout change if the recovery guarantees require new metadata
 or the existing pool fails agreed latency, throughput or space goals.
 No numerical goals have been agreed yet.
